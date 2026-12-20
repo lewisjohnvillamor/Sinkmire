@@ -2,6 +2,28 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.8.2 — 2026-12-21
+
+Safer updates, and fixes from a bug hunt (fuzzing, slow clients, broken apps).
+
+### Added
+- **Safe updates.** Re-running the installer stages the new binary, checks that it accepts the current config before replacing anything, keeps the old one as `sinkmire.prev`, and puts it back automatically if the new version does not come up healthy within 10 seconds.
+- **Opt-in automatic updates:** `--auto-update` checks weekly and installs patch releases (bug fixes) only; `--auto-update=minor` also takes feature releases; `--no-auto-update` turns it off. Host installs only; it installs exactly the version it checked.
+- **Forward-compatible config.** Unknown settings and sections are warnings, not errors, so a config written for a newer version still runs on an older one (rollback). `sinkmire check` and the installer print the warnings.
+- CI loads the example config of every earlier release with the new binary.
+
+### Fixed
+- The fake API crashed a connection thread (debug builds) or wrapped around (release) on `?page=18446744073709551615`; out-of-range pages now get a 400.
+- Absorbed requests replayed the app's own 404 page with Sinkmire's random probe path in it (`Cannot GET /43djk…`): the probe path is now replaced by the requested one.
+- Chunked uploads from flagged clients waited for the read timeout (about 5 s) before the reply; the end of the body is now recognised.
+- `HEAD` on a decoy returned a body; `POST` to a fake file returned 200 instead of nginx's 405.
+- Malformed request lines (`GET /`, unknown protocol) were passed to the app; they now get a 400.
+- A slow client could hold a connection thread indefinitely by sending headers one byte at a time; headers must now arrive within 20 seconds.
+- An app that keeps chunked replies open after `Connection: close` held a thread until timeout; chunked replies are now relayed by their chunk sizes.
+- DNS lookups for the upstream ran under a lock shared by all requests; IP addresses are no longer re-resolved.
+- If the app was down when Sinkmire started, the 404 page it imitates was never learned; it now retries every 30 seconds.
+- A re-run of the installer on a Traefik install with no options fell through to the host install.
+
 ## 0.8.1 — 2026-12-21
 
 ### Fixed

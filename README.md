@@ -215,6 +215,20 @@ Alerts: set `[alerts]` to `discord`, `slack`, `telegram` or `generic` (raw JSON 
 
 Admin endpoints bind to `127.0.0.1:9099` only. Never expose them.
 
+## Updating
+
+Run the same install command again, with no options:
+
+```bash
+curl -fsSL https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download/install.sh | sudo bash
+```
+
+Your config, apps and nginx changes stay as they are. The new binary has to accept your config before it replaces the running one, and if it is not healthy within 10 seconds the previous version is put back. Nginx sends traffic straight to the app while Sinkmire restarts, so the site stays up.
+
+Nothing updates by itself unless you ask for it: add `--auto-update` to check weekly and install bug-fix releases (0.8.1 → 0.8.2) only, or `--auto-update=minor` for feature releases too. `--no-auto-update` turns it off; `journalctl -t sinkmire-update` shows what it did.
+
+Configs are compatible both ways: a config from any earlier release loads in a newer one (CI checks this for every release), and from 0.8.2 on, settings an older version does not know are warnings instead of errors, so rolling back works too.
+
 ## Coolify, Traefik and other proxies in Docker
 
 Sinkmire also runs as a container between a Docker-based proxy and your app: **Traefik (Coolify's proxy) → Sinkmire → app**. `install.sh --traefik --domain <host>` sets this up in one command (see [Install](#install-one-command)). Sinkmire follows the app to its new address on every redeploy.

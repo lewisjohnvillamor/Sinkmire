@@ -56,6 +56,9 @@ fn main() {
         }
         "check" => {
             let c = load();
+            for w in &c.warnings {
+                say!("warning: {w}");
+            }
             let alerts_on = !c.alerts.url.is_empty() && c.alerts.kind != "none";
             say!("config OK — mode={}, profile={} (page {} records, drip {}s, {} tarpit slots), {} app(s), alerts={}",
                 if c.mode == config::Mode::Shadow { "shadow" } else { "observe" }, c.profile, c.maze_page_size, c.drip_secs, c.max_tarpit,
@@ -120,6 +123,9 @@ fn run(cfg: Config) {
         let trips = detect::Tripwires::build(&cfg, &a.disable_tripwires).unwrap_or_else(|e| die(&e));
         apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default(), addrs: Default::default() }));
     }
+    for w in &cfg.warnings {
+        eprintln!("warning: config {w}");
+    }
     eprintln!("sinkmire {} starting in {} mode, profile {}", env!("CARGO_PKG_VERSION"), if cfg.mode == config::Mode::Shadow { "shadow" } else { "observe" }, cfg.profile);
     let admin_addr = cfg.admin_listen.clone();
     let st = Arc::new(State::new(cfg, tx));
@@ -134,10 +140,13 @@ fn run(cfg: Config) {
     if st.cfg.mimic_headers {
         let (st, apps) = (st.clone(), apps.clone());
         spawn("mimic", move || loop {
+            // every 10 minutes; every 30 seconds while an app can't be reached
+            // (e.g. Sinkmire started before the app did)
+            let mut all_ok = true;
             for a in &apps {
-                proxy::learn_mimic(&st, a);
+                all_ok &= proxy::learn_mimic(&st, a);
             }
-            std::thread::sleep(Duration::from_secs(600));
+            std::thread::sleep(Duration::from_secs(if all_ok { 600 } else { 30 }));
         });
     }
 

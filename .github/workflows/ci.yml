@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # every release tag, for the config compatibility check
       - name: Rust toolchain
         run: rustup update stable && rustup default stable && rustup component add clippy
       - name: No third-party dependencies
@@ -25,6 +27,13 @@ jobs:
         run: cargo test --release --locked
       - name: Lint (static analysis)
         run: cargo clippy --release --all-targets --locked -- -D warnings
+      - name: Configs from every earlier release still load
+        run: |
+          for tag in $(git tag -l 'v*' --sort=version:refname); do
+            git show "$tag:deploy/config.example.toml" > /tmp/old.toml 2>/dev/null || continue
+            ./target/release/sinkmire check -c /tmp/old.toml >/dev/null || { echo "config of $tag no longer loads"; ./target/release/sinkmire check -c /tmp/old.toml; exit 1; }
+            echo "ok   $tag"
+          done
       - name: Shell scripts parse
         run: bash -n install.sh && bash -n uninstall.sh
       - name: Installer nginx helpers
