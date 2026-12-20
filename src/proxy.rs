@@ -9,9 +9,9 @@
 use crate::canary;
 use crate::config::{App, Mode};
 use crate::decoys::{self, Ctx, Out};
-use crate::detect::{self, Decoy, Tripwires};
-use crate::state::{inc, Event, Permit, ShadowWrite, State};
-use crate::util::{ct_eq, hex, hmac, now, ts, unhex, Rng};
+use crate::detect::{self, Decoy, Stack, Tripwires};
+use crate::state::{inc, ip_key, Event, Permit, ShadowWrite, State};
+use crate::util::{ct_eq, hex, hmac, http_date, now, ts, Rng};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering::Relaxed;
@@ -56,6 +56,10 @@ fn connect(app: &AppCtx) -> std::io::Result<TcpStream> {
 pub struct Mimic {
     pub headers: Vec<(String, String)>,
     pub cookie: Option<String>,
+    /// the app's technology, guessed from its own responses
+    pub stack: Option<Stack>,
+    /// the app's own "not found" page (status, content type, body), replayed when an attack is absorbed
+    pub not_found: Option<(u16, String, Vec<u8>)>,
 }
 
 const MIMIC: &[&str] = &[
@@ -223,16 +227,39 @@ pub fn sign_pass(secret: &str) -> String {
     format!("{t}.{}", hex(&hmac(secret.as_bytes(), &[b"pass", t.as_bytes()])))
 }
 
-/// Probe the real app's home page and remember what its responses look like.
-pub fn learn_mimic(st: &State, app: &AppCtx) {
-    let Ok(mut s) = connect(app) else { return };
+/// One plain GET to the app, as an anonymous visitor. HTTP/1.0 so the body
+/// comes back unchunked. Returns the head and up to 256 KB of body.
+fn probe(app: &AppCtx, path: &str) -> Option<(Head, Vec<u8>)> {
+    let mut s = connect(app).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let host = if app.app.public_host.is_empty() { "localhost" } else { &app.app.public_host };
-    if s.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
-        return;
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html,*/*\r\n\r\n").as_bytes()).ok()?;
+    let (raw, mut body) = read_head(&mut s)?;
+    let head = parse_head(&raw)?;
+    let mut buf = [0u8; 8192];
+    while body.len() < 256 * 1024 {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&buf[..n]),
+        }
     }
-    let Some(h) = read_head(&mut s).and_then(|(raw, _)| parse_head(&raw)) else { return };
-    let mut m = Mimic::default();
+    Some((head, body))
+}
+
+/// Look at the real app and remember what its responses look like: its
+/// security headers and session cookie, what it is built with, and its own
+/// "not found" page.
+pub fn learn_mimic(st: &State, app: &AppCtx) {
+    let Some((h, body)) = probe(app, "/") else { return };
+    let mut m = Mimic { stack: Some(Stack::detect(&h.headers, &String::from_utf8_lossy(&body[..body.len().min(64 * 1024)]))), ..Mimic::default() };
+    // a path that can't exist, to capture the app's 404
+    if let Some((nf, nf_body)) = probe(app, &format!("/{}", Rng::jitter().word(14).to_lowercase())) {
+        let status: u16 = nf.line[1].parse().unwrap_or(0);
+        if (400..500).contains(&status) && !nf.has("transfer-encoding") && nf_body.len() < 200 * 1024 {
+            let ctype = if nf.has("content-type") { nf.get("content-type").to_string() } else { "text/html".into() };
+            m.not_found = Some((status, ctype, nf_body));
+        }
+    }
     for (k, v) in &h.headers {
         let kl = k.to_ascii_lowercase();
         if MIMIC.contains(&kl.as_str()) && v.len() < 2048 {
@@ -264,6 +291,8 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
     let Some((raw, leftover)) = read_head(&mut client) else { return };
     let Some(req) = parse_head(&raw) else { return simple(&mut client, 400, "Bad Request") };
+    let mimic_stack = app.mimic.read().unwrap().stack;
+    let stack = app.app.stack.or(st.cfg.stack).or(mimic_stack).unwrap_or(Stack::Generic);
     if !st.cfg.health_path.is_empty() && req.line[1] == st.cfg.health_path {
         return simple(&mut client, 200, "ok");
     }
@@ -299,7 +328,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     if st.cfg.is_allowed_ip(&ip) || valid_pass(st, &req) {
         inc(&st.stats.allowlisted);
         let body = if chunked || len.unwrap_or(0) > 0 { Body::Stream(leftover, len) } else { Body::None };
-        return forward(st, app, client, &req, body);
+        return forward(st, app, client, &req, body, None);
     }
     if !identified {
         inc(&st.stats.unidentified);
@@ -357,8 +386,8 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     }
     if let Some(reuse) = canary::find(st.cfg.secret.as_bytes(), &scan, &st.cfg.token_prefix) {
         inc(&st.stats.canary_reuse);
-        let origin_ip = st.canary_origin_ip(&reuse.sid4).unwrap_or_else(|| "unknown/expired".into());
-        let detail = format!("{} minted for session {}… (ip {}) reused here", canary::kind_name(reuse.kind), hex(&reuse.sid4), origin_ip);
+        let origin_ip = st.canary_origin_ip(&reuse.owner).unwrap_or_else(|| "unknown/expired".into());
+        let detail = format!("{} handed out under id {} (first fetched by ip {}) was used here", canary::kind_name(reuse.kind), hex(&reuse.owner), origin_ip);
         if identified {
             st.record_hit(&sid, &ip, format!("canary_reuse {}", canary::kind_name(reuse.kind)), true);
         }
@@ -366,16 +395,36 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     }
 
     // 2. tripwires
-    if let Some(decoy) = app.trips.matches(&path) {
+    let hit = app.trips.matches(&path, stack);
+    if let Some((decoy, false)) = hit {
+        // Bait for some other technology: serving it here would give the game away.
+        // The client is still flagged, and the app answers with its own "not found".
+        inc(&st.stats.tripwire_hits);
+        let newly = identified && st.record_hit(&sid, &ip, format!("tripwire {method} {path}"), true);
+        st.emit(mk("tripwire", if shadow { "flag_only" } else { "logged" }, format!("decoy={} not served on a {} app", decoy.name(), stack.name())), newly);
+    }
+    if let Some((decoy, true)) = hit {
         inc(&st.stats.tripwire_hits);
         let newly = identified && st.record_hit(&sid, &ip, format!("tripwire {method} {path}"), true);
         if !shadow {
             st.emit(mk("tripwire", "would_decoy", format!("decoy={}", decoy.name())), true);
-            return forward(st, app, client, &req, body);
+            return forward(st, app, client, &req, body, None);
         }
-        let seed = hmac(st.cfg.secret.as_bytes(), &[b"seed", sid.as_bytes()]);
-        let sid_bytes = unhex(&sid).unwrap_or_else(|| vec![0; 8]);
-        let sid4 = [sid_bytes[0], sid_bytes[1], sid_bytes[2], sid_bytes[3]];
+        // Who shares one set of fake secrets: this client, this address, or the whole site.
+        let owner = match st.cfg.canary_scope.as_str() {
+            "site" => "site".to_string(),
+            "ip" => ip_key(&ip),
+            _ => sid.clone(),
+        };
+        let seed = hmac(st.cfg.secret.as_bytes(), &[b"seed", owner.as_bytes()]);
+        let oh = hmac(st.cfg.secret.as_bytes(), &[b"owner", owner.as_bytes()]);
+        let sid4 = [oh[0], oh[1], oh[2], oh[3]];
+        let session = hex(&hmac(st.cfg.secret.as_bytes(), &[b"adm", owner.as_bytes()])[..20]);
+        let secret = st.cfg.secret.as_bytes();
+        let creds = format!("{}\n{}\n{}", req.get("authorization"), req.get("x-api-key"), query);
+        let authed = canary::find_kind(secret, &creds, &st.cfg.token_prefix, Some(canary::KIND_API)).is_some();
+        let login_ok = method == "POST" && canary::find_kind(secret, &body_text, &st.cfg.token_prefix, Some(canary::KIND_PASSWORD)).is_some();
+        let has_session = req.get("cookie").contains(&format!("{}={session}", decoys::ADMIN_COOKIE));
         let mut keys = canary::mint_all(st.cfg.secret.as_bytes(), sid4, &st.cfg.token_prefix);
         let real_canary = !st.cfg.canary_aws_key_id.is_empty();
         if real_canary {
@@ -402,6 +451,12 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             page_size: st.cfg.maze_page_size,
             seed,
             keys: &keys,
+            stack,
+            authed,
+            lure_auth: st.cfg.lure_auth,
+            login_ok,
+            has_session,
+            session: &session,
         };
         let mut out = decoys::render(decoy, &ctx);
         if lure != "/_internal" {
@@ -428,7 +483,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             out.delay_ms = Rng::jitter().range(lo, hi + 1);
         }
         let drip = st.cfg.drip_secs > 0 && out.status == 200 && method == "GET" && matches!(decoy, Decoy::Internal | Decoy::Sql);
-        return respond(st, app, &mut client, out, drip);
+        return respond(st, app, &mut client, out, drip, &path);
     }
 
     // 3. attack signatures
@@ -439,10 +494,26 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             let newly = identified && st.record_hit(&sid, &ip, format!("signature {sig}"), true);
             // a scanner User-Agent alone is not an exploit attempt: flag, but let it through
             if shadow && sig != "scanner_user_agent" {
+                // Answer the way the app itself would, minus the attack:
+                //  - payload only in the query string of a GET: the app gets the same path with
+                //    the query removed, so its real page comes back and it never sees the payload
+                //  - otherwise: the app's own "not found" page, learned earlier
+                let clean_path = detect::signature(&detect::percent_decode(raw_path), "").is_none();
+                if matches!(method, "GET" | "HEAD") && clean_path && matches!(body, Body::None) {
+                    st.emit(mk("signature", "absorbed", format!("signature={sig} (query removed, app answered)")), true);
+                    return forward(st, app, client, &req, Body::None, Some(raw_path));
+                }
                 st.emit(mk("signature", "absorbed", format!("signature={sig}")), true);
                 drain(&mut client, &mut body, st.cfg.max_shadow_body);
+                let learned = app.mimic.read().unwrap().not_found.clone();
+                if let Some((status, ctype, page)) = learned {
+                    let mut msg = head_bytes(status, &ctype, page.len(), &app.mimic.read().unwrap().headers);
+                    msg.extend_from_slice(&page);
+                    let _ = client.write_all(&msg);
+                    return;
+                }
                 let json = req.get("accept").contains("json") || req.get("content-type").contains("json");
-                return respond(st, app, &mut client, decoys::signature_reply(json), false);
+                return respond(st, app, &mut client, decoys::signature_reply(json), false, &path);
             }
             st.emit(mk("signature", if shadow { "flagged" } else { "logged" }, format!("signature={sig}")), newly);
         }
@@ -463,7 +534,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         }
     }
 
-    forward(st, app, client, &req, body);
+    forward(st, app, client, &req, body, None);
 }
 
 /// Public hostname to show inside decoys. nginx sends Host=sinkmire_<app> unless the
@@ -506,9 +577,21 @@ fn drain(client: &mut TcpStream, body: &mut Body, cap: usize) {
 
 /// Send a decoy. With `drip`, the body goes out a few bytes at a time while a
 /// tarpit slot is held — unless all slots are busy, in which case it goes out at once.
-fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: bool) {
+fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: bool, path: &str) {
     let mimic = app.mimic.read().unwrap().clone();
-    let mut extra = vec![("Cache-Control".to_string(), "no-store".to_string())];
+    let mut extra: Vec<(String, String)> = Vec::new();
+    if out.file && out.status == 200 {
+        // What a web server sends for a file on disk. The "modified" time is fixed per
+        // file and install (derived from the secret), and always in the past.
+        let h = hmac(st.cfg.secret.as_bytes(), &[b"mtime", path.as_bytes()]);
+        let mtime = 1_700_000_000 + u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64 % 80_000_000;
+        extra.push(("Last-Modified".into(), http_date(mtime)));
+        extra.push(("ETag".into(), format!("\"{:x}-{:x}\"", mtime, out.body.len())));
+        extra.push(("Accept-Ranges".into(), "bytes".into()));
+    } else {
+        extra.push(("Cache-Control".into(), "no-store".into()));
+    }
+    extra.extend(out.headers.iter().cloned());
     if let Some(loc) = &out.location {
         extra.push(("Location".into(), loc.clone()));
     }
@@ -578,22 +661,26 @@ fn shadow_write(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, si
     let mut rng = Rng::jitter();
     std::thread::sleep(Duration::from_millis(rng.range(120, 450)));
     let method = req.line[0].as_str();
-    let out = if ctype.contains("json") || req.get("accept").contains("json") {
+    let out = if !app.app.shadow_json.is_empty() && !ctype.contains("form") {
+        // the answer this app's own API would give, as configured
+        let status = if app.app.shadow_status != 0 { app.app.shadow_status } else if method == "POST" { 201 } else { 200 };
+        Out { status, body: app.app.shadow_json.replace("{id}", &rng.range(10_000, 99_999).to_string()), ..Out::new(200, "application/json", String::new()) }
+    } else if ctype.contains("json") || req.get("accept").contains("json") {
         let b = crate::obj! { "ok" => true, "id" => rng.range(10_000, 99_999), "status" => if method == "DELETE" { "deleted" } else { "saved" } };
-        Out { status: if method == "POST" { 201 } else { 200 }, ctype: "application/json", body: b.dump(), delay_ms: 0, location: None, canaries: false }
+        Out::new(if method == "POST" { 201 } else { 200 }, "application/json", b.dump())
     } else if ctype.contains("form") {
         let back = req.get("referer");
         let ok = !back.is_empty() && back.len() < 2048 && back.bytes().all(|c| c.is_ascii_graphic());
         let loc = if ok { back.to_string() } else { req.line[1].split('?').next().unwrap_or("/").to_string() };
-        Out { status: 303, ctype: "text/html", body: String::new(), delay_ms: 0, location: Some(loc), canaries: false }
+        Out { location: Some(loc), ..Out::new(303, "text/html", String::new()) }
     } else {
-        Out { status: 200, ctype: "text/plain", body: "OK".into(), delay_ms: 0, location: None, canaries: false }
+        Out::new(200, "text/plain", "OK".into())
     };
-    respond(st, app, client, out, false);
+    respond(st, app, client, out, false, "");
 }
 
 /// Pass the request to the real app and relay the answer.
-fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Body) {
+fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Body, target: Option<&str>) {
     inc(&st.stats.forwarded);
     let timeout = Duration::from_secs(st.cfg.upstream_timeout_secs);
     let mut up = match connect(app) {
@@ -611,7 +698,7 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
 
     // Same request line, same headers. Only: drop our own pass header, fix the Host
     // nginx invented for the upstream block, and ask for one request per connection.
-    let mut head = format!("{} {} {}\r\n", req.line[0], req.line[1], req.line[2]);
+    let mut head = format!("{} {} {}\r\n", req.line[0], target.unwrap_or(&req.line[1]), req.line[2]);
     for (k, v) in &req.headers {
         let kl = k.to_ascii_lowercase();
         if kl == "x-sinkmire-pass" || (!upgrade && matches!(kl.as_str(), "connection" | "keep-alive" | "proxy-connection")) {

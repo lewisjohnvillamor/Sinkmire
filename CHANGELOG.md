@@ -2,6 +2,25 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.7.0 — 2026-12-20
+
+Believability: the bait now adapts to the app it protects.
+
+### Added
+- **Stack-aware bait.** `stack = "auto"` detects the app's technology (Node, PHP, WordPress, Laravel, Java, Python, Ruby, .NET) and serves only bait that fits it. `.env` and config decoys are written in that stack's style.
+- **Selective admin login.** Only the password planted in the fake files works; the pages behind it need the session cookie.
+- **Token-protected fake API and MCP server** (`lure_auth`, on by default). Datasets are finite and consistent, with per-record pages.
+- **Realistic key formats**, including a valid GitHub token checksum.
+- **Static-file headers** on file decoys (`Last-Modified`, `ETag`, `Accept-Ranges`).
+- **Native-looking absorption.** Attack payloads in a query string are stripped and the app answers; otherwise the app's own "not found" page is replayed.
+- `canary_scope` (`client` / `ip` / `site`), per-app `shadow_json` / `shadow_status`, per-app `stack`.
+
+### Changed
+- `/wp-login.php`, `/wp-admin` and `/xmlrpc.php` are never served as decoys. Off WordPress they flag the client; on WordPress they are left to the real site.
+- Bait for another technology flags the client and lets the app answer, instead of serving a decoy.
+- The fake API no longer answers without the planted token. Set `lure_auth = false` for the old behaviour.
+- The fake Stripe variable in `.env` decoys is now `STRIPE_SECRET_KEY`.
+
 ## 0.6.0 — 2026-12-20
 
 - **Real canary keys:** `canary_aws_key_id` / `canary_aws_secret` serve a provider-issued canary AWS key pair in decoys, so you are alerted when a stolen key is tried against AWS itself.

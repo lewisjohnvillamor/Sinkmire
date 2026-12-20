@@ -100,14 +100,6 @@ pub fn hex(b: &[u8]) -> String {
     s
 }
 
-pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if !b.len().is_multiple_of(2) {
-        return None;
-    }
-    b.chunks(2).map(|p| Some(((p[0] as char).to_digit(16)? * 16 + (p[1] as char).to_digit(16)?) as u8)).collect()
-}
-
 const B32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 pub fn b32(data: &[u8]) -> String {
@@ -155,6 +147,33 @@ pub fn b64(data: &[u8]) -> String {
         out.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
     }
     out
+}
+
+/// CRC-32 (IEEE 802.3), as used in GitHub token checksums.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// Base-62 (0-9 A-Z a-z), left-padded with zeros to `width`.
+pub fn base62(mut n: u64, width: usize) -> String {
+    const A: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(A[(n % 62) as usize]);
+        n /= 62;
+    }
+    while out.len() < width {
+        out.push(b'0');
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap()
 }
 
 // ---------- randomness ----------
@@ -222,6 +241,15 @@ pub fn rfc3339(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// HTTP date, e.g. Sun, 20 Dec 2026 11:53:14 GMT
+pub fn http_date(secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let iso = rfc3339(secs); // YYYY-MM-DDTHH:MM:SSZ
+    let month: usize = iso[5..7].parse().unwrap_or(1);
+    format!("{}, {} {} {} {} GMT", DAYS[((secs / 86_400) % 7) as usize], &iso[8..10], MONTHS[month - 1], &iso[0..4], &iso[11..19])
 }
 
 // ---------- JSON writer ----------
@@ -382,7 +410,13 @@ mod tests {
         assert_eq!(b32(b"foobar"), "MZXW6YTBOI");
         assert_eq!(b64(b"foobar"), "Zm9vYmFy");
         assert_eq!(b64(b"fo"), "Zm8=");
-        assert_eq!(unhex(&hex(&d)).unwrap(), d);
+        assert_eq!(hex(&d), "0102030405fafbfcfdfe");
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(base62(0, 6), "000000");
+        assert_eq!(base62(61, 1), "z");
+        assert_eq!(base62(62 * 62 + 1, 6), "000101");
+        assert_eq!(http_date(1_797_767_594), "Sun, 20 Dec 2026 11:53:14 GMT");
+        assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
     }
     #[test]
     fn time_and_json() {

@@ -18,7 +18,7 @@ One static binary under 1 MB, about 1 MB of RAM when idle. **Zero third-party li
 
 <p align="center"><img src="docs/img/supports.svg" alt="Runs on Ubuntu and Debian, Droplets or any VPS, systemd or Docker, x86-64 and ARM64. Sits behind nginx, Apache, HAProxy, Caddy, Traefik and Coolify, with Cloudflare in front. Alerts through Discord, Slack, Telegram or any JSON webhook. Exports nginx deny lists and WAF IP lists." width="100%"></p>
 
-**Contents:** [Where it sits](#where-it-sits) · [Reverse proxies](#works-behind-any-reverse-proxy) · [Install](#install-on-a-droplet-ubuntudebian--nginx) · [What it does](#what-it-does) · [Toughness and profiles](#toughness-wasting-bots-time-not-yours) · [Resource limits](#resource-limits-what-an-attacker-cannot-make-you-spend) · [Cloudflare](#behind-cloudflare) · [Real canary keys](#real-canary-keys-optional) · [Operating it](#operating-it) · [Coolify / Docker](#coolify-traefik-and-other-proxies-in-docker) · [Limits](#limits-honest)
+**Contents:** [Where it sits](#where-it-sits) · [Reverse proxies](#works-behind-any-reverse-proxy) · [Install](#install-on-a-droplet-ubuntudebian--nginx) · [What it does](#what-it-does) · [Believability](#believability) · [Toughness and profiles](#toughness-wasting-bots-time-not-yours) · [Resource limits](#resource-limits-what-an-attacker-cannot-make-you-spend) · [Cloudflare](#behind-cloudflare) · [Real canary keys](#real-canary-keys-optional) · [Operating it](#operating-it) · [Coolify / Docker](#coolify-traefik-and-other-proxies-in-docker) · [Limits](#limits-honest)
 
 ## Works behind any reverse proxy
 
@@ -70,15 +70,32 @@ Behind the Cloudflare proxy, install with `--cloudflare`: see [Behind Cloudflare
 
 | Stage | Trigger | Observe mode | Shadow mode |
 |---|---|---|---|
-| Tripwire | `/.env*`, `/.git/`, `/.aws/`, `/wp-login.php`, `/phpmyadmin`, `/actuator`, `*.sql`, `/swagger.json`, `/.well-known/mcp.json`, `/_internal/*` … (`sinkmire check` lists all of them) | log + alert, app answers | session flagged, decoy served |
-| Signature | SQLi, traversal, XSS, log4shell, SSTI, SSRF metadata, command injection | log | flagged, fake "no results" reply, **app never sees the payload** |
+| Tripwire that fits your app | `/.env*`, `/.git/`, `/.aws/`, `*.sql`, `/swagger.json`, `/.well-known/mcp.json`, the lure area, plus stack-specific bait (`sinkmire check` lists them) | log + alert, app answers | client flagged, decoy served |
+| Tripwire for another technology | e.g. `/wp-login.php` or `/actuator` on a Node app | log | client flagged; the app's own "not found" answers |
+| Signature | SQLi, traversal, XSS, log4shell, SSTI, SSRF metadata, command injection | log | flagged; the app answers without the payload, or its own "not found" page is replayed. **The app never sees the payload** |
 | Scanner UA | sqlmap, nuclei, ffuf, wpscan, strix… | log | flagged, request passes |
-| Canary reuse | one of our fake keys shows up in any header, query string or body | alert (always) | alert + flag |
-| Flagged session writes | POST/PUT/PATCH/DELETE | logged as `would_shadow` | swallowed: JSON `201 {"ok":true}`, forms get `303` back to the referer |
+| Canary reuse | a fake key, token or planted password shows up in any header, query string or body | alert | alert + flag |
+| Flagged client writes | POST/PUT/PATCH/DELETE | logged as `would_shadow` | swallowed: answered with `shadow_json` (your API's own shape), or `201 {"ok":true}`; forms get `303` back to the referer |
 
-**Breadcrumbs:** the fake `.env`, git config, phpinfo, actuator, SQL dump and OpenAPI spec all point to `/_internal/api/v1`, `/_internal/admin` and `/_internal/mcp`. An agent that bites keeps going deeper into fake territory. The internal API is an endless, slowly served, paginated dataset that burns the agent's time and token budget. The fake MCP server answers `initialize`, `tools/list` and `tools/call` (`get_secret` hands out more canaries).
+**Breadcrumbs:** the fake files point to an internal API, an admin login and an MCP server under the lure path, and hand over the token and password that unlock them. An agent that bites keeps going deeper into fake territory, and every step it takes with those credentials is an alert.
 
 **Decoys are per session:** values come from the session id, so a re-fetch shows the same "secrets". Fake people use **your own domain** for emails, so no real outside person ever appears. Decoys contain no scripts or payloads. There is no hack-back.
+
+## Believability
+
+A decoy only wastes an attacker's time while it passes for real. Sinkmire adapts its bait to the app it protects:
+
+- **It matches your technology.** Sinkmire works out what the app is built with from its own responses (or you set `stack`), then serves only bait that belongs: a Spring actuator on a Java app, `phpinfo` on a PHP app, a `.env` written the way that framework writes one. Bait for any other technology still flags the client, but the app's own "not found" page answers. On WordPress, the real `/wp-login.php` is left alone.
+- **Logins are selective.** The fake admin rejects guessed passwords like a real one. Only the password planted in the fake files gets in, and it sets a session cookie the pages behind it require.
+- **The internal API wants a token.** It answers `401` until the token from the fake files is presented. Datasets are large but finite, page counts add up, and a record looks the same in a list and on its own page.
+- **Keys survive offline checks.** Right prefixes, lengths and alphabets; the GitHub token carries a valid checksum.
+- **Files look like files.** `Last-Modified`, `ETag`, `Accept-Ranges` and the content type a web server gives a file of that kind.
+- **Absorbed attacks look native.** A payload in a query string is stripped and the app answers the clean request; otherwise the app's own "not found" page is replayed. Swallowed writes can answer in your API's shape (`shadow_json`).
+- **Consistency is your choice.** `canary_scope = "client"` gives every visitor unique secrets (best tracing, but two visitors can compare notes); `"site"` shows everyone the same.
+
+See what was detected with `curl -s localhost:9099/stats` (the `apps` list).
+
+What still gives it away: data "saved" by a swallowed write never shows up on a later read; the fake keys do not work against the real services (unless you set a [real canary](#real-canary-keys-optional)); and the fake area lives under a path the real app would not have. Sinkmire has not yet been measured against a live attack agent.
 
 ## Toughness (wasting bots' time, not yours)
 
@@ -97,7 +114,7 @@ Bigger pages cost attackers more tokens and cost you bandwidth (a `max` page is 
 
 - **Drip-feed:** fake API pages and SQL dumps arrive a few bytes at a time, passed through nginx unbuffered. `/stats` shows `bot_seconds_wasted` and a rough `attacker_tokens_wasted_est`.
 - **Capped:** when all tarpit slots are busy, further bots get instant answers, so a botnet can't use the tarpit to use up your connections.
-- **Endless:** every fake page links to the next page and to seven more fake datasets.
+- **Deep:** five fake datasets of up to 900,000 records each; at 60 records a page that is tens of thousands of slow pages, each linking to the rest.
 - **Per-install randomness:** the installer picks a random `lure_prefix` (e.g. `/_private`) and `token_prefix` (e.g. `srv_sk_`). Every key and decoy value is derived from your server's own secret. Reading this source code doesn't tell an attacker what your bait looks like.
 - **Looks native:** decoys copy the real app's security headers (`X-Powered-By`, CSP, HSTS…) and set a cookie with the same name as your app's session cookie.
 
@@ -188,6 +205,7 @@ Trade-offs you should know:
 - **One thread per connection** instead of an async runtime: about 3,500 requests/second through Sinkmire on a 2-core test box. Plenty for a Droplet; put a busier site on a bigger profile and server.
 
 ## Limits (honest)
+- A determined human can still work out that the fake area is fake (see [Believability](#believability)); by then they have already set off the alert.
 - A careful attacker who only uses legitimate paths never trips anything. This doesn't replace patching, auth or a WAF.
 - The fake Stripe/GitHub/internal keys are dead strings, and so is the AWS key unless you set a [real canary](#real-canary-keys-optional). An agent that tests a dead key against the real service learns it is fake. You still got the alert the moment they took it.
 - A flag follows the client IP for an hour (`ip_flag_secs`). People sharing that IP (offices, mobile carriers) have their writes swallowed too for that hour; lower it if your users are mostly on shared IPs.
