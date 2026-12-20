@@ -2,13 +2,6 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
-
-- **Installer:** `--patch-nginx` also patches sites that reach the app through a named `upstream` block (`proxy_pass http://app_backend;` where the block lists only `127.0.0.1:<port>`), and finds `X-Real-IP` set in an `include`d file instead of warning or adding a second one. Tests in `tests/install-nginx.sh`, run by CI.
-- **Coolify:** `docs/coolify.md` section 4b and `deploy/coolify/traefik-existing-app.yaml` put Sinkmire in front of an app that already runs in Coolify without changing its settings, falling back to Coolify's own route; covers network aliases for single-container apps.
-- **Wazuh:** agent snippet, rules and guide (`deploy/wazuh/`, `docs/wazuh.md`).
-- `.gitattributes` keeps LF line endings, so a Windows clone copied to a server still runs.
-
 ## 0.7.0 — 2026-12-20
 
 Believability: the bait now adapts to the app it protects.
@@ -21,6 +14,14 @@ Believability: the bait now adapts to the app it protects.
 - **Static-file headers** on file decoys (`Last-Modified`, `ETag`, `Accept-Ranges`).
 - **Native-looking absorption.** Attack payloads in a query string are stripped and the app answers; otherwise the app's own "not found" page is replayed.
 - `canary_scope` (`client` / `ip` / `site`), per-app `shadow_json` / `shadow_status`, per-app `stack`.
+
+### Installing
+- **One-command install.** `curl -fsSL …/releases/latest/download/install.sh | sudo bash -s -- --app web=3000 --patch-nginx` downloads the binary, config template, service file and uninstaller from the release (SHA-256 verified) into `/opt/sinkmire`. Nothing to clone or build.
+- New installer options: `--domain` (public hostname for decoys), `--allow-ip` (repeatable), and `--cloudflare` now recognises a server that already restores the real visitor IP.
+- **Installer:** `--patch-nginx` also patches sites that reach the app through a named `upstream` block (`proxy_pass http://app_backend;` where the block lists only `127.0.0.1:<port>`), and finds `X-Real-IP` set in an `include`d file instead of warning or adding a second one. Tests in `tests/install-nginx.sh`, run by CI.
+- **Coolify:** `docs/coolify.md` section 4b and `deploy/coolify/traefik-existing-app.yaml` put Sinkmire in front of an app that already runs in Coolify without changing its settings, falling back to Coolify's own route; covers network aliases for single-container apps.
+- **Wazuh:** agent snippet, rules and guide (`deploy/wazuh/`, `docs/wazuh.md`).
+- `.gitattributes` keeps LF line endings, so a Windows clone copied to a server still runs.
 
 ### Changed
 - `/wp-login.php`, `/wp-admin` and `/xmlrpc.php` are never served as decoys. Off WordPress they flag the client; on WordPress they are left to the real site.

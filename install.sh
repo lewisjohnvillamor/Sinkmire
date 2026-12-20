@@ -1,16 +1,46 @@
 #!/usr/bin/env bash
-# Sinkmire installer for an existing Ubuntu/Debian server (e.g. a DigitalOcean Droplet)
-# running nginx in front of one or more apps.
+# Sinkmire installer for a Linux server with nginx in front of one or more apps.
 #
-#   sudo ./install.sh --app web=3000                    # install, observe mode, print nginx change
-#   sudo ./install.sh --app web=3000 --app api=8080 --patch-nginx
-#   sudo ./install.sh --app shop=4000                   # later: add another app
-#   sudo ./install.sh --app web=3000 --patch-nginx --cloudflare   # sites are behind Cloudflare's proxy
-#   sudo ./install.sh --app web=3000 --profile heavy    # light|standard|heavy|max (default: picked from this server's RAM)
+# One command, nothing to clone or build (your app listens on 127.0.0.1:3000):
+#
+#   curl -fsSL https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download/install.sh \
+#     | sudo bash -s -- --app web=3000 --patch-nginx
+#
+# Or from a clone of the repository:
+#
+#   sudo ./install.sh --app web=3000 --patch-nginx
+#
+# Options:
+#   --app name=port     an app to protect; repeat for more (run again later to add another)
+#   --patch-nginx       point your nginx sites at Sinkmire (backup, test, automatic rollback)
+#   --cloudflare        the sites are behind Cloudflare's proxy: restore the real visitor IP
+#   --domain host       the site's public hostname, used inside decoys (read from nginx when patching)
+#   --allow-ip addr     an IP or CIDR that skips every check (monitors, your office); repeatable
+#   --profile name      light | standard | heavy | max (default: picked from this server's RAM and CPUs)
+#   --mode name         observe (default: log only) | shadow (deception on)
+#   --site name         a name for decoys to use (default: this server's hostname)
 #
 # Safe by default: starts in OBSERVE mode, and nginx keeps a backup route straight
 # to your app, so if Sinkmire is stopped or crashes your site keeps working.
 set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Sinkmire installer
+
+  sudo ./install.sh --app name=port [--app name=port ...] [options]
+
+  --app name=port     an app to protect; repeat for more (run again later to add another)
+  --patch-nginx       point your nginx sites at Sinkmire (backup, test, automatic rollback)
+  --cloudflare        the sites are behind Cloudflare's proxy: restore the real visitor IP
+  --domain host       the site's public hostname, used inside decoys
+  --allow-ip addr     an IP or CIDR that skips every check; repeatable
+  --profile name      light | standard | heavy | max
+  --mode name         observe (default) | shadow
+  --site name         a name for decoys to use
+USAGE
+  exit 1
+}
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN=/usr/local/bin/sinkmire
@@ -18,7 +48,11 @@ ETC=/etc/sinkmire
 CFG=$ETC/config.toml
 DATA=/var/lib/sinkmire
 NGINX_UP=/etc/nginx/conf.d/sinkmire-upstreams.conf
+REL="${SINKMIRE_RELEASE_BASE:-https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download}"
+ORIG_ARGS=("$@")
 APPS=()
+ALLOW=()
+DOMAIN=""
 PATCH=0
 CF=0
 PROFILE=""
@@ -74,14 +108,15 @@ nginx_site_and_includes() {
 }
 
 # Stop here when sourced by the tests: only the helpers above are wanted.
-[[ ${BASH_SOURCE[0]} != "$0" ]] && return 0
+if (return 0 2>/dev/null); then return 0; fi
 
-usage() { sed -n '2,14p' "$0"; exit 1; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --app) APPS+=("$2"); shift 2 ;;
     --patch-nginx) PATCH=1; shift ;;
     --cloudflare) CF=1; shift ;;
+    --domain) DOMAIN="$2"; shift 2 ;;
+    --allow-ip) ALLOW+=("$2"); shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --site) SITE="$2"; shift 2 ;;
@@ -102,11 +137,35 @@ if [[ -z $PROFILE ]]; then
 fi
 [[ $PROFILE =~ ^(light|standard|heavy|max)$ ]] || { c_err "--profile must be light, standard, heavy or max"; exit 1; }
 
+[[ -z $DOMAIN || $DOMAIN =~ ^[A-Za-z0-9.-]+$ ]] || { c_err "--domain must be a hostname like example.com"; exit 1; }
+for a in ${ALLOW[@]+"${ALLOW[@]}"}; do [[ $a =~ ^[0-9A-Fa-f:./]+$ ]] || { c_err "--allow-ip '$a' is not an IP address or CIDR"; exit 1; }; done
+
+# ---------- one-command install: fetch the installer's own files ----------
+# Piped from curl there is no repository beside this script, so the config
+# template, service file and uninstaller come from the same release (checksum
+# verified) and are kept in /opt/sinkmire. Then the installer runs from there.
+if [[ ! -f "$DIR/deploy/config.example.toml" ]]; then
+  command -v curl >/dev/null || { c_err "curl is needed to download Sinkmire"; exit 1; }
+  HOME_DIR=/opt/sinkmire; t=$(mktemp -d)
+  if curl -fsSL --max-time 60 -o "$t/sinkmire-deploy.tar.gz" "$REL/sinkmire-deploy.tar.gz" \
+     && curl -fsSL --max-time 30 -o "$t/SHA256SUMS" "$REL/SHA256SUMS" \
+     && (cd "$t" && grep " sinkmire-deploy.tar.gz\$" SHA256SUMS | sha256sum -c --status); then
+    mkdir -p "$HOME_DIR" && tar -xzf "$t/sinkmire-deploy.tar.gz" -C "$HOME_DIR" --no-same-owner
+    rm -rf "$t"
+    c_ok "installer files downloaded to $HOME_DIR (checksum verified)"
+    exec bash "$HOME_DIR/install.sh" "${ORIG_ARGS[@]}"
+  fi
+  rm -rf "$t"
+  c_err "could not download the installer files from $REL"
+  c_err "clone https://github.com/lewisjohnvillamor/sinkmire and run ./install.sh from there instead"
+  exit 1
+fi
+
 # ---------- binary ----------
 ARCH="$(uname -m)"
 if [[ -x "$DIR/bin/sinkmire-$ARCH" ]]; then
   install -m 0755 "$DIR/bin/sinkmire-$ARCH" "$BIN.new" && mv -f "$BIN.new" "$BIN"
-elif REL="https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download" && t=$(mktemp -d) \
+elif t=$(mktemp -d) \
      && curl -fsSL --max-time 60 -o "$t/sinkmire-$ARCH" "$REL/sinkmire-$ARCH" 2>/dev/null \
      && curl -fsSL --max-time 30 -o "$t/SHA256SUMS" "$REL/SHA256SUMS" 2>/dev/null \
      && (cd "$t" && grep " sinkmire-$ARCH\$" SHA256SUMS | sha256sum -c --status); then
@@ -153,7 +212,15 @@ for spec in "${APPS[@]}"; do
   lp=$(next_port)
   # drop the commented example app the first time, then append the real one
   printf '\n[[app]]\nname = "%s"\nlisten = "127.0.0.1:%s"\nupstream = "http://127.0.0.1:%s"\n' "$name" "$lp" "$port" >> "$CFG"
+  [[ -n $DOMAIN ]] && printf 'public_host = "%s"\n' "$DOMAIN" >> "$CFG"
   c_ok "app '$name': nginx -> 127.0.0.1:$lp (Sinkmire) -> 127.0.0.1:$port"
+done
+# --allow-ip: add to the allow list, keeping what is already there
+for a in ${ALLOW[@]+"${ALLOW[@]}"}; do
+  grep -q "^allow_ips = .*\"$a\"" "$CFG" && continue
+  if grep -q '^allow_ips = \[\]' "$CFG"; then sed -i "s#^allow_ips = \[\]#allow_ips = [\"$a\"]#" "$CFG"
+  else sed -i "s#^allow_ips = \[\(.*\)\]#allow_ips = [\1, \"$a\"]#" "$CFG"; fi
+  c_ok "allow list: $a skips every check"
 done
 chown root:sinkmire "$CFG"; chmod 0640 "$CFG"
 $BIN check -c "$CFG" >/dev/null || { $BIN check -c "$CFG"; exit 1; }
@@ -173,7 +240,11 @@ systemctl is-active --quiet sinkmire && c_ok "service running (journalctl -u sin
 
 # ---------- nginx ----------
 if ! command -v nginx >/dev/null; then
-  c_warn "nginx not found. Point your reverse proxy at the listen ports above, keeping a fallback to the app."
+  c_ok "Sinkmire is installed and running (mode=$MODE)."
+  c_warn "nginx was not found, so nothing was wired up. Point your reverse proxy at the Sinkmire port(s) above and keep the app as its fallback:"
+  echo "   HAProxy, Apache, Caddy:  https://github.com/lewisjohnvillamor/sinkmire/blob/main/docs/proxies.md"
+  echo "   Traefik / Coolify:       https://github.com/lewisjohnvillamor/sinkmire/blob/main/docs/coolify.md"
+  echo "   remove it again:         sudo $DIR/uninstall.sh"
   exit 0
 fi
 { echo "# generated by sinkmire install.sh — regenerate with: sinkmire nginx"; $BIN nginx -c "$CFG" | grep -v '^# .*point your'; } > "$NGINX_UP"
@@ -183,7 +254,9 @@ c_ok "nginx upstreams written: $NGINX_UP"
 # ---------- Cloudflare: restore the real visitor IP ----------
 # nginx only trusts CF-Connecting-IP when the connection really comes from a
 # Cloudflare address, so the header can't be spoofed by someone hitting the Droplet directly.
-if [[ $CF -eq 1 ]]; then
+if [[ $CF -eq 1 ]] && nginx -T 2>/dev/null | grep -Eq '^[[:space:]]*real_ip_header[[:space:]]'; then
+  c_ok "nginx already restores the real visitor IP (real_ip_header is set) — nothing to add for Cloudflare"
+elif [[ $CF -eq 1 ]]; then
   CF_BASE="${CF_IPS_BASE:-https://www.cloudflare.com}"
   tmp=$(mktemp)
   if { curl -fsS --max-time 15 "$CF_BASE/ips-v4"; echo; curl -fsS --max-time 15 "$CF_BASE/ips-v6"; echo; } > "$tmp" 2>/dev/null \
@@ -268,3 +341,4 @@ echo "   stats:      curl -s localhost:9099/stats"
 echo "   test:       curl -s http://YOUR_DOMAIN/.env   (observe mode: your app answers, event is logged)"
 echo "   go live:    sudo sed -i 's/^mode = .*/mode = \"shadow\"/' $CFG && sudo systemctl restart sinkmire"
 echo "   alerts:     edit [alerts] in $CFG"
+echo "   remove:     sudo $DIR/uninstall.sh"

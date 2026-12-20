@@ -35,16 +35,24 @@ It does not fit serverless or edge hosting (no server to run on), Windows/IIS, o
 
 ## Install on a Droplet (Ubuntu/Debian + nginx)
 
+One command on the server. Your app listens on `127.0.0.1:3000`:
+
 ```bash
-ssh root@your-droplet
-git clone https://github.com/lewisjohnvillamor/sinkmire /opt/sinkmire
-cd /opt/sinkmire
-sudo ./install.sh --app web=3000 --patch-nginx          # your app listens on 127.0.0.1:3000
-# more apps on the same Droplet:
-sudo ./install.sh --app api=8080 --app admin=4000 --patch-nginx
+curl -fsSL https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download/install.sh \
+  | sudo bash -s -- --app web=3000 --patch-nginx
 ```
 
-No Rust toolchain is needed: the installer downloads the prebuilt static binary for your CPU (x86-64 or ARM64) from the [latest release](https://github.com/lewisjohnvillamor/sinkmire/releases/latest) and verifies its SHA-256. Useful flags: `--profile light|standard|heavy|max` (default: picked from the server's RAM and CPUs), `--cloudflare` (sites behind Cloudflare's proxy), `--mode shadow`.
+Nothing to clone or build: it downloads the static binary for your CPU (x86-64 or ARM64), the config template, the service file and the uninstaller from the [latest release](https://github.com/lewisjohnvillamor/sinkmire/releases/latest), verifies their SHA-256, and keeps them in `/opt/sinkmire`. It needs `curl`, `systemd` and root. Prefer to read it first? Clone the repo and run `sudo ./install.sh …` from there; it is the same script.
+
+| Option | What it does |
+|---|---|
+| `--app name=port` | an app to protect; repeat for several, or run again later to add one |
+| `--patch-nginx` | point your nginx sites at Sinkmire, including sites that use a named `upstream` block (backup, `nginx -t`, automatic rollback) |
+| `--cloudflare` | the sites are behind Cloudflare's proxy: restore the real visitor IP (skipped if nginx already does) |
+| `--domain host` | the public hostname to use inside decoys (read from nginx when patching) |
+| `--allow-ip addr` | an IP or CIDR that skips every check: monitors, your office; repeatable |
+| `--profile name` | `light`, `standard`, `heavy` or `max` (default: picked from the server's RAM and CPUs) |
+| `--mode shadow` | start with deception on instead of observe-only |
 
 What the installer does:
 - Installs `/usr/local/bin/sinkmire`, a locked-down systemd service and `/etc/sinkmire/config.toml` (fresh secrets, **observe mode**).
@@ -52,7 +60,7 @@ What the installer does:
 - With `--patch-nginx`: rewrites `proxy_pass http://127.0.0.1:3000;` to `proxy_pass http://sinkmire_web;` in your site files. It backs them up first, runs `nginx -t`, and rolls back automatically if the test fails. It also reads `server_name` so the decoys use your real domain.
 - Without `--patch-nginx`, it prints the one-line change for you to make yourself.
 
-Remove everything with `sudo ./uninstall.sh` (nginx goes back to pointing straight at the apps).
+Remove everything with `sudo /opt/sinkmire/uninstall.sh` (or `./uninstall.sh` in a clone). nginx goes back to pointing straight at the apps.
 
 ### Rollout
 1. **Observe** (default) for a few days. Everything reaches your app. Watch `journalctl -u sinkmire -f` or `/var/lib/sinkmire/events.jsonl` for tripwire hits that come from your own tools.
