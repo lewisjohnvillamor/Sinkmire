@@ -1,13 +1,18 @@
 # Sinkmire
 
-A deception reverse proxy for servers you already run. Instead of telling AI attack agents and scanners "403, try the next door", it tells them **yes**: fake `.env` files, fake admin panels, a fake internal API and MCP server, and fake keys. Every one of those keys is watermarked, so you can trace it back. Once a session touches bait, **its writes are swallowed** — it gets `200 OK`, but nothing reaches your app.
+<p align="center"><img src="docs/img/hero.svg" alt="Sinkmire: tell attack bots yes, give them nothing. Zero third-party libraries, 0.86 MB static binary, about 1 MB of RAM when idle, no telemetry." width="100%"></p>
+
+A deception reverse proxy for servers you already run. Instead of telling AI attack agents and scanners "403, try the next door", it tells them **yes**: fake `.env` files, fake admin panels, a fake internal API and MCP server, and fake keys. Every one of those keys is watermarked, so you can trace it back. Once a client touches bait, **its writes are swallowed**: it gets `200 OK`, but nothing reaches your app.
 
 One static binary under 1 MB, about 1 MB of RAM when idle. **Zero third-party libraries**: `Cargo.lock` lists only Sinkmire itself. No LLM in the request path, no telemetry.
 
-```
-visitor ──► nginx ──► Sinkmire :8101 ──► your app :3000
-                 └──────── backup ────────┘   (if Sinkmire is down, nginx goes straight to the app)
-```
+<p align="center"><img src="docs/img/attacker-journey.svg" alt="What an attacker gets: five steps that each look like progress and are all fake, while a normal visitor passes straight through." width="100%"></p>
+
+## Where it sits
+
+<p align="center"><img src="docs/img/architecture.svg" alt="Visitors reach nginx (optionally through Cloudflare), nginx sends traffic to Sinkmire, Sinkmire passes normal requests to your app. If Sinkmire is down, nginx uses a backup route straight to the app." width="100%"></p>
+
+<p align="center"><img src="docs/img/supports.svg" alt="Runs on Ubuntu and Debian, Droplets or any VPS, systemd or Docker. Sits behind nginx and Cloudflare. Alerts through Discord, Slack, Telegram or any JSON webhook. Exports nginx deny lists and WAF IP lists." width="100%"></p>
 
 ## Install on a Droplet (Ubuntu/Debian + nginx)
 
@@ -40,6 +45,8 @@ Behind the Cloudflare proxy: set `behind_cloudflare = true` **only if** the Drop
 
 ## What it does
 
+<p align="center"><img src="docs/img/decoys.svg" alt="Twelve built-in decoys: .env, git config, cloud credentials, admin login, database admin, Spring actuator, SQL dump, OpenAPI spec, MCP server, app config files, phpinfo and an endless internal API." width="100%"></p>
+
 | Stage | Trigger | Observe mode | Shadow mode |
 |---|---|---|---|
 | Tripwire | `/.env*`, `/.git/`, `/.aws/`, `/wp-login.php`, `/phpmyadmin`, `/actuator`, `*.sql`, `/swagger.json`, `/.well-known/mcp.json`, `/_internal/*` … (`sinkmire check` lists all of them) | log + alert, app answers | session flagged, decoy served |
@@ -53,6 +60,8 @@ Behind the Cloudflare proxy: set `behind_cloudflare = true` **only if** the Drop
 **Decoys are per session:** values come from the session id, so a re-fetch shows the same "secrets". Fake people use **your own domain** for emails, so no real outside person ever appears. Decoys contain no scripts or payloads. There is no hack-back.
 
 ## Toughness (wasting bots' time, not yours)
+
+<p align="center"><img src="docs/img/profiles.svg" alt="Tokens per fake API page by profile: light about 1,400, standard 3,400, heavy 11,300, max 28,300." width="100%"></p>
 
 Pick a profile by server size. The installer chooses one from the server's RAM and CPU count; override with `--profile` or in the config.
 
