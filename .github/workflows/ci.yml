@@ -27,3 +27,5 @@ jobs:
         run: cargo clippy --release --all-targets --locked -- -D warnings
       - name: Shell scripts parse
         run: bash -n install.sh && bash -n uninstall.sh
+      - name: Installer nginx helpers
+        run: bash tests/install-nginx.sh

@@ -28,7 +28,7 @@ Sinkmire speaks plain HTTP on a local port, so any proxy that can forward to it 
 |---|---|---|
 | nginx | automatic, below | tested |
 | HAProxy, Apache httpd | a few lines: [docs/proxies.md](docs/proxies.md) | tested |
-| Traefik / Coolify | [docs/coolify.md](docs/coolify.md) | Sinkmire side tested; not yet run on a live Coolify server |
+| Traefik / Coolify | [docs/coolify.md](docs/coolify.md) | in production in front of existing Coolify apps (section 4b); the Compose-resource setup is not yet tested live |
 | Caddy | [docs/proxies.md](docs/proxies.md) | not yet tested |
 
 It does not fit serverless or edge hosting (no server to run on), Windows/IIS, or a site with no reverse proxy in front (Sinkmire does not do TLS).
@@ -187,6 +187,8 @@ Admin endpoints bind to `127.0.0.1:9099` only. Never expose them.
 Sinkmire also runs as a container between a Docker-based proxy and your app: **Traefik (Coolify's proxy) → Sinkmire → app**. Give the domain to the Sinkmire service, set `trusted_proxies` to the proxy's Docker network so visitors can be told apart, and point `upstream` at the app's service name. Sinkmire follows the app to its new address on every redeploy.
 
 Step by step, including Cloudflare and an optional fail-open route: **[docs/coolify.md](docs/coolify.md)**. Example files are in [`deploy/coolify/`](deploy/coolify/).
+
+Sending events to Wazuh (agent snippet and rules): **[docs/wazuh.md](docs/wazuh.md)**.
 
 This path is newer than the nginx installer and has not yet been run on a live Coolify server; try it on a non-production app first.
 
