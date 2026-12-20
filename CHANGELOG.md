@@ -2,7 +2,7 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.8.0 — 2026-12-21
 
 ### Added
 - **Coolify / Traefik in one command:** `install.sh --traefik --domain <host>` finds the app behind the hostname from its Traefik labels, starts the Sinkmire container on the app's network, writes a route file that fails over to the app's own route, checks the site through it and removes the route again if the check fails. Stops with the exact Coolify setting to add when a single-container app has no stable network name.
