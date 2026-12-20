@@ -20,3 +20,4 @@ systemctl disable --now sinkmire 2>/dev/null || true
 rm -f /etc/systemd/system/sinkmire.service /usr/local/bin/sinkmire
 systemctl daemon-reload
 echo "Sinkmire removed. Config and event log kept in /etc/sinkmire and /var/lib/sinkmire (delete manually if you want)."
+echo "nginx now sends traffic straight to each app's address. Your original site files, as they were before Sinkmire, are in /etc/sinkmire/nginx-backup-*."
