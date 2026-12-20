@@ -41,8 +41,8 @@ for i, (big, small) in enumerate(tiles):
 svg("hero.svg", 346, b, "Sinkmire: a deception proxy with zero third-party libraries, a 0.86 MB binary, about 1 MB of idle RAM and no telemetry")
 
 # ---------- 2. architecture ----------
-b = [t(48, 50, "Where it sits", 22, INK, 700), t(48, 76, "Between nginx and your app, on the same server. If Sinkmire stops, nginx goes straight to the app.", 15, INK2)]
-nodes = [(48, "Visitors", "and bots"), (236, "Cloudflare", "optional"), (424, "nginx", "TLS, your sites"), (612, "Sinkmire", "127.0.0.1:8101"), (800, "Your app", "127.0.0.1:3000")]
+b = [t(48, 50, "Where it sits", 22, INK, 700), t(48, 76, "Between your reverse proxy and your app. If Sinkmire stops, the proxy goes straight to the app.", 15, INK2)]
+nodes = [(48, "Visitors", "and bots"), (236, "Cloudflare", "optional"), (424, "Your proxy", "any reverse proxy"), (612, "Sinkmire", "127.0.0.1:8101"), (800, "Your app", "127.0.0.1:3000")]
 for i, (x, a, s2) in enumerate(nodes):
     hl = a == "Sinkmire"
     b += [box(x, 150, 132, 76, "#12332d" if hl else PANEL, AQUA if hl else LINE, 10, 2 if hl else 1),
@@ -60,7 +60,7 @@ b += [arrow(678, 230, 678, 268, AQUA),
 b += [box(48, 272, 340, 96, PANEL, LINE), t(68, 300, "Alerts", 15, INK, 600),
       t(68, 324, "Discord, Slack, Telegram or any webhook,", 13.5, INK2), t(68, 346, "rate-limited per attacker.", 13.5, INK2)]
 b.append(arrow(420, 320, 392, 320, AQUA))
-svg("architecture.svg", 400, b, "Architecture: visitors, optional Cloudflare, nginx, Sinkmire, your app, with a fail-open backup route from nginx straight to the app")
+svg("architecture.svg", 400, b, "Architecture: visitors, optional Cloudflare, your reverse proxy (nginx, Traefik, Caddy, Apache or HAProxy), Sinkmire, your app, with a fail-open backup route from the proxy straight to the app")
 
 # ---------- 3. attacker journey ----------
 b = [t(48, 50, "What an attacker gets", 22, INK, 700), t(48, 76, "Each step looks like progress. None of it is real, and every step tells you more about them.", 15, INK2)]
@@ -125,8 +125,8 @@ svg("profiles.svg", 410, b, "Bar chart of tokens per fake API page by profile: l
 
 # ---------- 6. supports ----------
 b = [t(48, 50, "Works with what you already have", 22, INK, 700)]
-cols = [("Runs on", ["Ubuntu and Debian", "Droplets or any VPS", "systemd or Docker", "x86-64 (ARM: from source)"]),
-        ("Sits behind", ["nginx, set up for you", "Cloudflare, real IPs kept", "many sites per server", "WebSockets and uploads"]),
+cols = [("Runs on", ["Ubuntu and Debian", "Droplets or any VPS", "systemd or Docker", "x86-64 and ARM64"]),
+        ("Sits behind", ["nginx (auto-installed)", "Apache, HAProxy, Caddy", "Traefik and Coolify", "Cloudflare in front"]),
         ("Tells you via", ["Discord", "Slack", "Telegram", "any JSON webhook"]),
         ("Feeds", ["nginx deny lists", "WAF and Cloudflare IP lists", "JSON-lines event log", "local stats endpoint"])]
 for i, (head, items) in enumerate(cols):
@@ -134,5 +134,5 @@ for i, (head, items) in enumerate(cols):
     b += [box(x, 76, 207, 168), t(x + 16, 106, head, 15, AQUA, 700)]
     for j, it in enumerate(items):
         b += [f'<circle cx="{x+20}" cy="{132 + j*27}" r="2.5" fill="{INK2}"/>', t(x + 30, 137 + j * 27, it, 13, INK)]
-svg("supports.svg", 270, b, "What Sinkmire works with: Ubuntu and Debian servers, nginx, Cloudflare, Discord, Slack, Telegram and webhook alerts, and IP list exports")
+svg("supports.svg", 270, b, "What Sinkmire works with: Ubuntu and Debian servers; nginx, Apache, HAProxy, Caddy, Traefik and Coolify, with Cloudflare in front; Discord, Slack, Telegram and webhook alerts; IP list exports")
 print("ok")

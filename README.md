@@ -13,9 +13,22 @@ One static binary under 1 MB, about 1 MB of RAM when idle. **Zero third-party li
 
 ## Where it sits
 
-<p align="center"><img src="docs/img/architecture.svg" alt="Visitors reach nginx (optionally through Cloudflare), nginx sends traffic to Sinkmire, Sinkmire passes normal requests to your app. If Sinkmire is down, nginx uses a backup route straight to the app." width="100%"></p>
+<p align="center"><img src="docs/img/architecture.svg" alt="Visitors reach your reverse proxy (optionally through Cloudflare), the proxy sends traffic to Sinkmire, Sinkmire passes normal requests to your app. If Sinkmire is down, the proxy uses a backup route straight to the app." width="100%"></p>
 
-<p align="center"><img src="docs/img/supports.svg" alt="Runs on Ubuntu and Debian, Droplets or any VPS, systemd or Docker. Sits behind nginx and Cloudflare. Alerts through Discord, Slack, Telegram or any JSON webhook. Exports nginx deny lists and WAF IP lists." width="100%"></p>
+<p align="center"><img src="docs/img/supports.svg" alt="Runs on Ubuntu and Debian, Droplets or any VPS, systemd or Docker, x86-64 and ARM64. Sits behind nginx, Apache, HAProxy, Caddy, Traefik and Coolify, with Cloudflare in front. Alerts through Discord, Slack, Telegram or any JSON webhook. Exports nginx deny lists and WAF IP lists." width="100%"></p>
+
+## Works behind any reverse proxy
+
+Sinkmire speaks plain HTTP on a local port, so any proxy that can forward to it will do.
+
+| Proxy | Setup | Status |
+|---|---|---|
+| nginx | automatic, below | tested |
+| HAProxy, Apache httpd | a few lines: [docs/proxies.md](docs/proxies.md) | tested |
+| Traefik / Coolify | [docs/coolify.md](docs/coolify.md) | Sinkmire side tested; not yet run on a live Coolify server |
+| Caddy | [docs/proxies.md](docs/proxies.md) | not yet tested |
+
+It does not fit serverless or edge hosting (no server to run on), Windows/IIS, or a site with no reverse proxy in front (Sinkmire does not do TLS).
 
 ## Install on a Droplet (Ubuntu/Debian + nginx)
 

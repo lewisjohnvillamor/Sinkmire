@@ -2,6 +2,10 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- Docs: setup for HAProxy, Apache httpd and Caddy (`docs/proxies.md`); figures updated for "any reverse proxy".
+
 ## 0.5.0 — 2026-12-20
 
 ### Added
