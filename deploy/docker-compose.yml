@@ -1,0 +1,10 @@
+# For Droplets where apps run in Docker. host networking lets Sinkmire reach
+# apps published on 127.0.0.1 and lets host nginx reach Sinkmire.
+services:
+  sinkmire:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    network_mode: host
+    restart: always
+    volumes:
+      - /etc/sinkmire/config.toml:/etc/sinkmire/config.toml:ro
+      - /var/lib/sinkmire:/var/lib/sinkmire

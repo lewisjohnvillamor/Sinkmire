@@ -1,0 +1,150 @@
+# Sinkmire
+
+A deception reverse proxy for servers you already run. Instead of telling AI attack agents and scanners "403, try the next door", it tells them **yes**: fake `.env` files, fake admin panels, a fake internal API and MCP server, and fake keys. Every one of those keys is watermarked, so you can trace it back. Once a session touches bait, **its writes are swallowed** — it gets `200 OK`, but nothing reaches your app.
+
+One static binary under 1 MB, about 1 MB of RAM when idle. **Zero third-party libraries**: `Cargo.lock` lists only Sinkmire itself. No LLM in the request path, no telemetry.
+
+```
+visitor ──► nginx ──► Sinkmire :8101 ──► your app :3000
+                 └──────── backup ────────┘   (if Sinkmire is down, nginx goes straight to the app)
+```
+
+## Install on a Droplet (Ubuntu/Debian + nginx)
+
+```bash
+ssh root@your-droplet
+git clone https://github.com/lewisjohnvillamor/sinkmire /opt/sinkmire
+cd /opt/sinkmire
+sudo ./install.sh --app web=3000 --patch-nginx          # your app listens on 127.0.0.1:3000
+# more apps on the same Droplet:
+sudo ./install.sh --app api=8080 --app admin=4000 --patch-nginx
+```
+
+What the installer does:
+- Installs `/usr/local/bin/sinkmire`, a locked-down systemd service and `/etc/sinkmire/config.toml` (fresh secrets, **observe mode**).
+- Writes `/etc/nginx/conf.d/sinkmire-upstreams.conf`. Each app gets an `upstream sinkmire_<name>` whose backup server is the app itself (fail-open).
+- With `--patch-nginx`: rewrites `proxy_pass http://127.0.0.1:3000;` to `proxy_pass http://sinkmire_web;` in your site files. It backs them up first, runs `nginx -t`, and rolls back automatically if the test fails. It also reads `server_name` so the decoys use your real domain.
+- Without `--patch-nginx`, it prints the one-line change for you to make yourself.
+
+Remove everything with `sudo ./uninstall.sh` (nginx goes back to pointing straight at the apps).
+
+### Rollout
+1. **Observe** (default) for a few days. Everything reaches your app. Watch `journalctl -u sinkmire -f` or `/var/lib/sinkmire/events.jsonl` for tripwire hits that come from your own tools.
+2. Fix false positives: add the IPs of monitors and your office to `allow_ips`, and add any paths your app really serves to `disable_tripwires`.
+3. **Shadow**: `sudo sed -i 's/^mode = .*/mode = "shadow"/' /etc/sinkmire/config.toml && sudo systemctl restart sinkmire`
+
+### Requirement: real client IP
+nginx must send the visitor IP: `proxy_set_header X-Real-IP $remote_addr;`. The installer adds it when it's safe to. Without it, every visitor looks like 127.0.0.1. Sinkmire then **refuses to flag anyone** (it still serves decoys on bait paths) and counts the requests under `unidentified_client_ip` in `/stats`.
+
+Behind the Cloudflare proxy: set `behind_cloudflare = true` **only if** the Droplet firewall accepts only Cloudflare IPs. Otherwise anyone could spoof `CF-Connecting-IP`.
+
+## What it does
+
+| Stage | Trigger | Observe mode | Shadow mode |
+|---|---|---|---|
+| Tripwire | `/.env*`, `/.git/`, `/.aws/`, `/wp-login.php`, `/phpmyadmin`, `/actuator`, `*.sql`, `/swagger.json`, `/.well-known/mcp.json`, `/_internal/*` … (`sinkmire check` lists all of them) | log + alert, app answers | session flagged, decoy served |
+| Signature | SQLi, traversal, XSS, log4shell, SSTI, SSRF metadata, command injection | log | flagged, fake "no results" reply, **app never sees the payload** |
+| Scanner UA | sqlmap, nuclei, ffuf, wpscan, strix… | log | flagged, request passes |
+| Canary reuse | one of our fake keys shows up in any header, query string or body | alert (always) | alert + flag |
+| Flagged session writes | POST/PUT/PATCH/DELETE | logged as `would_shadow` | swallowed: JSON `201 {"ok":true}`, forms get `303` back to the referer |
+
+**Breadcrumbs:** the fake `.env`, git config, phpinfo, actuator, SQL dump and OpenAPI spec all point to `/_internal/api/v1`, `/_internal/admin` and `/_internal/mcp`. An agent that bites keeps going deeper into fake territory. The internal API is an endless, slowly served, paginated dataset that burns the agent's time and token budget. The fake MCP server answers `initialize`, `tools/list` and `tools/call` (`get_secret` hands out more canaries).
+
+**Decoys are per session:** values come from the session id, so a re-fetch shows the same "secrets". Fake people use **your own domain** for emails, so no real outside person ever appears. Decoys contain no scripts or payloads. There is no hack-back.
+
+## Toughness (wasting bots' time, not yours)
+
+Pick a profile by server size. The installer chooses one from the server's RAM and CPU count; override with `--profile` or in the config.
+
+| Profile | Fake API page | ≈ tokens per page | Drip | Bots held at once | Good for |
+|---|---|---|---|---|---|
+| `light` | 25 records | 1,400 | 10 s | 50 | 1 vCPU / 512 MB–1 GB |
+| `standard` | 60 records | 3,400 | 20 s | 200 | 1–2 vCPU / 2 GB |
+| `heavy` | 200 records | 11,000 | 30 s | 1,000 | 4 vCPU / 8 GB |
+| `max` | 500 records | 28,000 | 40 s | 4,000 | big box, unmetered bandwidth |
+
+Bigger pages cost attackers more tokens and cost you bandwidth (a `max` page is about 110 KB). `maze_page_size`, `drip_secs` and `max_tarpit` can each be set on their own.
+
+- **Drip-feed:** fake API pages and SQL dumps arrive a few bytes at a time, passed through nginx unbuffered. `/stats` shows `bot_seconds_wasted` and a rough `attacker_tokens_wasted_est`.
+- **Capped:** when all tarpit slots are busy, further bots get instant answers, so a botnet can't use the tarpit to use up your connections.
+- **Endless:** every fake page links to the next page and to seven more fake datasets.
+- **Per-install randomness:** the installer picks a random `lure_prefix` (e.g. `/_private`) and `token_prefix` (e.g. `srv_sk_`). Every key and decoy value is derived from your server's own secret. Reading this source code doesn't tell an attacker what your bait looks like.
+- **Looks native:** decoys copy the real app's security headers (`X-Powered-By`, CSP, HSTS…) and set a cookie with the same name as your app's session cookie.
+
+## Resource limits (what an attacker cannot make you spend)
+
+| Resource | Limit |
+|---|---|
+| Memory | 50k tracked sessions max (about 30 MB at a full table in testing); when full, newcomers are simply not tracked. systemd `MemoryMax=512M` on top. |
+| CPU | No per-request scans of the session table; sweeps run at most every 30 s. Detection is plain linear string matching: there is no regex engine to backtrack. |
+| Connections | `max_conns` (4,096 by default). Above it Sinkmire hangs up at once and nginx uses its backup route to the app, so overload fails open. |
+| Tarpit | `max_tarpit` slowed responses at once (by profile). |
+| Disk | `max_events_per_sec` (50) lines, `max_log_mb` (200) file cap, logrotate daily, 14 days kept. |
+| Alerts | per attacker IP every 10 min, plus `max_per_min` (20) globally. |
+| Network | No telemetry. Outbound connections go only to your app and, if you configure one, your alert webhook. The service file has two commented lines that make the kernel enforce this. |
+
+A flag sticks to the client **IP** for `ip_flag_secs` (1 h; IPv6 by /64), so rotating the User-Agent doesn't shake it off. Trade-off: other people behind the same NAT IP have their writes swallowed for that hour too. Lower it or set 0 if your users are mostly on shared mobile IPs.
+
+## Behind Cloudflare
+
+```
+visitor ─► Cloudflare (TLS, DDoS, WAF, cache) ─► Droplet nginx ─► Sinkmire ─► app
+```
+
+- Install with `--cloudflare`. nginx then takes the real visitor IP from `CF-Connecting-IP`, but only on connections that really come from Cloudflare's ranges, so it can't be spoofed. Leave `behind_cloudflare = false`.
+- Lock the Droplet's firewall (ports 80/443) to Cloudflare's IP ranges so nobody can skip Cloudflare and hit the origin directly.
+- Decoys are sent with `Cache-Control: no-store`, so Cloudflare never caches a fake `.env` and serves it to someone else.
+- Don't add Cloudflare WAF rules that block the bait paths, or the traps never get touched. Do feed `curl localhost:9099/intel?format=json` into a Cloudflare IP list to block repeat offenders at the edge.
+- Apps hosted entirely on Cloudflare (Workers/Pages) never pass through the Droplet, so Sinkmire doesn't cover them.
+
+## Operating it
+
+```bash
+curl -s localhost:9099/stats                      # counters
+curl -s localhost:9099/sessions                   # flagged sessions + what they touched
+curl -s localhost:9099/shadow-writes              # what attackers tried to write
+curl -s 'localhost:9099/intel?format=nginx'       # deny lines, or ?format=json for a WAF/Cloudflare list
+sinkmire check                                   # validate config, list tripwires per app
+sinkmire sign                                    # X-Sinkmire-Pass header (valid 5 min) for CI/your bots
+```
+
+Alerts: set `[alerts]` to `discord`, `slack`, `telegram` or `generic` (raw JSON event). They are rate-limited per session and event type; canary reuse always alerts.
+
+Admin endpoints bind to `127.0.0.1:9099` only. Never expose them.
+
+## Docker
+If your apps run in Docker with nginx on the host: `docker compose -f deploy/docker-compose.yml up -d` (host networking, same config file). Make `/var/lib/sinkmire` writable by UID 65534. The Docker path is provided as-is and is less tested than the systemd install.
+
+## No dependencies
+
+Everything is in `src/` and uses only the Rust standard library: the HTTP handling, SHA-256/HMAC for the canary watermarks (checked against the published test vectors), the config reader and the JSON writer. That means no supply chain to audit and no library updates to chase.
+
+Trade-offs you should know:
+
+- **Alerts use the system `curl`** for HTTPS, so TLS stays with your OS and its security updates. No curl, no alerts (`sinkmire check` warns you).
+- **Hand-written HTTP** is kept deliberately dumb: requests are forwarded with the same request line and headers nginx sent, bodies and responses are relayed byte for byte, and anything with ambiguous framing is refused with a 400. It is meant to sit behind nginx, not face the internet directly.
+- **One thread per connection** instead of an async runtime: about 3,500 requests/second through Sinkmire on a 2-core test box. Plenty for a Droplet; put a busier site on a bigger profile and server.
+
+## Limits (honest)
+- A careful attacker who only uses legitimate paths never trips anything. This doesn't replace patching, auth or a WAF.
+- Agents that check keys against the real service (e.g. `aws sts get-caller-identity`) will learn the AWS key is fake. You still got the alert the moment they took it: the bait is the alarm.
+- The fake AWS/Stripe/GitHub keys are dead strings. If someone tries them against AWS itself, you won't see it here; for that, use real Thinkst Canarytokens.
+- Sessions are IP + User-Agent. Shared NAT (offices, mobile carriers) can lump people together, so `flagged_reads = "pass"` stays the default.
+- Plain HTTP upstreams on the same host only (the normal Droplet setup).
+
+## Build from source
+
+```bash
+cargo build --release        # needs only a Rust toolchain; downloads nothing
+cargo test --release
+```
+
+For a fully static binary: `rustup target add x86_64-unknown-linux-musl && cargo build --release --target x86_64-unknown-linux-musl`.
+
+The installer looks for a binary in `bin/`, then downloads the latest release binary (SHA-256 verified), then falls back to `cargo build`.
+
+## License
+
+Apache-2.0. Copyright 2026 Lewis John Villamor. Inspired by Manifold's open-source Chicane.
+
+Use it only on servers and sites you own or are authorised to protect.

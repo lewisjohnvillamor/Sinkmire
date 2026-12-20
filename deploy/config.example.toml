@@ -1,0 +1,87 @@
+# Sinkmire config — /etc/sinkmire/config.toml
+# After editing:  sudo sinkmire check && sudo systemctl restart sinkmire
+
+# observe = log + alert only, the app answers everything (start here!)
+# shadow  = deception on: decoys served, flagged clients' writes swallowed
+mode = "observe"
+
+# 64 hex chars. Signs canary keys and session ids. Generate: sinkmire gen-secret
+secret = "CHANGE_ME_run_sinkmire_gen-secret"
+# Lets your own bots/CI skip all checks via an X-Sinkmire-Pass header (sinkmire sign)
+pass_secret = "CHANGE_ME_run_sinkmire_gen-secret"
+
+# Name used inside decoys (fake .env APP_NAME, admin page titles…)
+site_name = "Acme"
+
+# ---------------------------------------------------------------------------
+# How hard to lean on attackers. Pick by the size of this server:
+#
+#   profile     fake API page      drip    bots held   good for
+#               (≈ tokens each)            at once
+#   light       25 rec  (~1.4k)    10 s      50        1 vCPU / 512 MB–1 GB
+#   standard    60 rec  (~3.4k)    20 s     200        1–2 vCPU / 2 GB
+#   heavy      200 rec  (~11k)     30 s    1000        4 vCPU / 8 GB
+#   max        500 rec  (~28k)     40 s    4000        big box, unmetered bandwidth
+#
+# Bigger pages cost attackers more tokens and you more bandwidth (a 500-record
+# page is ~110 KB). Each held bot costs you one idle thread (~50 KB of RAM).
+profile = "standard"
+# Fine-tune any one of them (overrides the profile):
+# maze_page_size = 60
+# drip_secs = 20
+# max_tarpit = 200
+# ---------------------------------------------------------------------------
+
+# Header nginx puts the real client IP in. The installer's nginx setup sends X-Real-IP.
+ip_header = "x-real-ip"
+# Leave false when you installed with --cloudflare (nginx already restores the real IP).
+behind_cloudflare = false
+
+# Requests from these IPs/CIDRs skip every check (uptime monitors, office IP, your scanners)
+allow_ips = []
+
+# A flag also sticks to the client IP (IPv6: its /64) this long, so rotating the
+# User-Agent doesn't shake it off. Others sharing that IP are affected too. 0 = off.
+ip_flag_secs = 3600
+# Flagged clients' normal page reads: "pass" (untouched) or "slow" (delayed)
+flagged_reads = "pass"
+signatures = true            # SQLi / traversal / XSS / log4shell / scanner UA detection
+session_ttl_secs = 86400
+maze_delay_ms = [800, 2500]  # extra wait before each fake API page
+mimic_headers = true         # copy the real app's security headers + session cookie name onto decoys
+
+# Fake "VPN-only" area the decoys lead to, and the fake internal token prefix.
+# The installer picks random ones per server so a public copy of Sinkmire
+# can't be used to fingerprint you. Avoid paths your real app uses.
+lure_prefix = "/_internal"
+token_prefix = "sk-int-"
+
+# Built-in tripwires to turn OFF because your real app serves that path:
+# disable_tripwires = ["/config.json", "/actuator"]
+disable_tripwires = []
+
+# Extra tripwires, "path -> decoy". End the path with * to match everything under it.
+# Add /admin here ONLY if your app has no real /admin.
+# extra_tripwires = ["/admin* -> admin", "/api/debug -> env"]
+# decoy types: env git aws config wpconfig phpinfo admin openapi mcp mcp_manifest actuator sql internal htpasswd
+
+# Budgets, so a flood can't fill your disk or journal
+max_events_per_sec = 50
+max_log_mb = 200
+data_dir = "/var/lib/sinkmire"
+
+[alerts]
+kind = "none"            # discord | slack | telegram | generic | none   (sent with the system's curl)
+url = ""                 # webhook URL (telegram: https://api.telegram.org/bot<TOKEN>/sendMessage)
+telegram_chat_id = ""
+min_interval_secs = 600  # per attacker IP + event type
+max_per_min = 20         # global alert budget across all attackers
+server_label = ""        # shows in alerts, e.g. "droplet-1"
+
+# One [[app]] per site on this server. nginx -> listen -> (Sinkmire) -> upstream
+[[app]]
+name = "web"
+listen = "127.0.0.1:8101"
+upstream = "http://127.0.0.1:3000"
+# public_host = "example.com"   # your domain, used inside decoys
+# disable_tripwires = []        # per-app

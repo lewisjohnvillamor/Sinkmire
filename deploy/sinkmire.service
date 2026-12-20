@@ -1,0 +1,37 @@
+[Unit]
+Description=Sinkmire deception proxy
+Documentation=https://github.com/lewisjohnvillamor/sinkmire
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sinkmire
+Group=sinkmire
+ExecStart=/usr/local/bin/sinkmire run -c /etc/sinkmire/config.toml
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+# hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/sinkmire
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+MemoryMax=512M
+TasksMax=16384
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+# Not using webhook alerts? Uncomment these two lines and the kernel will block
+# every outbound connection from Sinkmire except to this machine.
+#IPAddressDeny=any
+#IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

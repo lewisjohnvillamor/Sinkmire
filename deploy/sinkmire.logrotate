@@ -1,0 +1,11 @@
+/var/lib/sinkmire/events.jsonl {
+    daily
+    rotate 14
+    maxsize 50M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su sinkmire sinkmire
+}
