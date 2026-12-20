@@ -2,7 +2,7 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.6.0 — 2026-12-20
 
 - **Real canary keys:** `canary_aws_key_id` / `canary_aws_secret` serve a provider-issued canary AWS key pair in decoys, so you are alerted when a stolen key is tried against AWS itself.
 - Docs: setup for HAProxy, Apache httpd and Caddy (`docs/proxies.md`); figures updated for "any reverse proxy".
