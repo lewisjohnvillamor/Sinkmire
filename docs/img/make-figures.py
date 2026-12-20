@@ -66,8 +66,8 @@ svg("architecture.svg", 400, b, "Architecture: visitors, optional Cloudflare, yo
 b = [t(48, 50, "What an attacker gets", 22, INK, 700), t(48, 76, "Each step looks like progress. None of it is real, and every step tells you more about them.", 15, INK2)]
 steps = [
     ("1", "Probes for secrets", "GET /.env", "Gets a convincing fake file. Every key in it is watermarked for this one client. You get an alert."),
-    ("2", "Follows the breadcrumbs", "GET /_private/api/v1/users", "The fake file points to a fake internal API, admin panel and MCP server. They all answer."),
-    ("3", "Drinks from the firehose", "?page=2, 3, 4 …", "Endless pages, dripped over 20 seconds each. Thousands of tokens per page, links to more datasets."),
+    ("2", "Follows the breadcrumbs", "GET /_private/api/v1/users", "The fake file points to an internal API, admin panel and MCP server. Its stolen token and password unlock them."),
+    ("3", "Drinks from the firehose", "?page=2, 3, 4 …", "Hundreds of pages per dataset, dripped over 20 seconds each. Thousands of tokens per page."),
     ("4", "Tries to change something", "POST /api/users", "Gets \"201 saved\". The write was swallowed, so your app never sees it."),
     ("5", "Uses a stolen key", "Authorization: Bearer srv_sk_…", "The watermark shows which client was handed that key. You get an alert."),
 ]
@@ -89,14 +89,14 @@ b += [box(48, y + 8, 864, 60, "#132a16", GOOD, 10, 1.5), f'<circle cx="84" cy="{
 svg("attacker-journey.svg", y + 100, b, "Five steps of an attacker's session against Sinkmire, each answered with a decoy, while a normal visitor passes straight through")
 
 # ---------- 4. decoys ----------
-b = [t(48, 50, "Built-in bait", 22, INK, 700), t(48, 76, "Paths real visitors never request. Touching one flags the client and serves a decoy made just for them.", 15, INK2)]
+b = [t(48, 50, "Built-in bait", 22, INK, 700), t(48, 76, "Paths real visitors never request. Sinkmire serves only the bait that fits your app's technology.", 15, INK2)]
 decoys = [
     ("/.env", "Environment file", "DB, AWS, Stripe, GitHub keys"), ("/.git/config", "Git config", "repo URL with a deploy token"),
-    ("/.aws/credentials", "Cloud credentials", "access key + secret"), ("/wp-login.php", "Admin login", "any password \"works\""),
-    ("/phpmyadmin", "Database admin", "fake login, fake dashboard"), ("/actuator/env", "Spring actuator", "environment dump"),
+    ("/.aws/credentials", "Cloud credentials", "access key + secret"), ("/_private/admin", "Admin login", "only the planted password works"),
+    ("/phpmyadmin", "Database admin", "served on PHP apps only"), ("/actuator/env", "Spring actuator", "served on Java apps only"),
     ("/backup.sql", "SQL dump", "staff table + service keys"), ("/swagger.json", "OpenAPI spec", "maps the fake internal API"),
     ("/.well-known/mcp.json", "MCP server", "tools that hand out more keys"), ("/config.json", "App config files", ".npmrc, appsettings, YAML"),
-    ("/phpinfo.php", "phpinfo page", "secrets in $_ENV"), ("/_private/api/…", "Internal API", "endless pages; path differs per server"),
+    ("/phpinfo.php", "phpinfo page", "secrets in $_ENV"), ("/_private/api/…", "Internal API", "needs the planted token; huge"),
 ]
 for i, (p, name, what) in enumerate(decoys):
     x, y = 48 + (i % 3) * 292, 104 + (i // 3) * 92

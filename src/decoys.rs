@@ -8,7 +8,7 @@
 //! domain, so no real outside person is ever named.
 
 use crate::canary::Minted;
-use crate::detect::Decoy;
+use crate::detect::{Decoy, Stack};
 use crate::util::{b64, json_field, Rng, J};
 use crate::{arr, obj};
 
@@ -22,6 +22,18 @@ pub struct Ctx<'a> {
     pub page_size: u64,
     pub seed: [u8; 32],
     pub keys: &'a Minted,
+    /// the protected app's technology, so file decoys look like they belong to it
+    pub stack: Stack,
+    /// the request carries a planted internal API token
+    pub authed: bool,
+    /// the fake internal API / MCP server demand that token
+    pub lure_auth: bool,
+    /// a login form was posted with the planted admin password
+    pub login_ok: bool,
+    /// the request carries the decoy admin session cookie
+    pub has_session: bool,
+    /// value for that cookie
+    pub session: &'a str,
 }
 
 pub struct Out {
@@ -31,11 +43,23 @@ pub struct Out {
     pub delay_ms: u64,
     pub location: Option<String>,
     pub canaries: bool,
+    /// extra response headers
+    pub headers: Vec<(String, String)>,
+    /// looks like a file left on disk: gets Last-Modified / ETag like a static file
+    pub file: bool,
 }
 
+/// What a web server sends for a file with no known type (`.env`, `.bak`, `.sql`…)
+const BIN: &str = "application/octet-stream";
+pub const ADMIN_COOKIE: &str = "adm_session";
+
 impl Out {
-    fn new(status: u16, ctype: &'static str, body: String) -> Out {
-        Out { status, ctype, body, delay_ms: 0, location: None, canaries: false }
+    pub fn new(status: u16, ctype: &'static str, body: String) -> Out {
+        Out { status, ctype, body, delay_ms: 0, location: None, canaries: false, headers: Vec::new(), file: false }
+    }
+    fn file(mut self) -> Out {
+        self.file = true;
+        self
     }
     fn with_keys(mut self) -> Out {
         self.canaries = true;
@@ -111,57 +135,100 @@ pub fn render(kind: Decoy, c: &Ctx) -> Out {
 
 fn env(c: &Ctx) -> Out {
     let mut r = c.rng(1);
-    let slug = c.slug();
-    let k = c.keys;
-    let body = format!(
-"APP_NAME={site}
-APP_ENV=production
-APP_KEY=base64:{appkey}
-APP_DEBUG=false
-APP_URL={base}
-
-DB_CONNECTION=pgsql
-DB_HOST={dbip}
-DB_PORT=5432
-DB_DATABASE={slug}_prod
-DB_USERNAME={slug}_app
-DB_PASSWORD={dbpw}
-
-REDIS_URL=redis://:{redispw}@{redisip}:6379/0
-
-AWS_ACCESS_KEY_ID={akid}
+    let (slug, k, base, domain) = (c.slug(), c.keys, c.base(), c.domain());
+    let (dbip, dbpw, redisip, redispw) = (c.priv_ip(&mut r), c.word(&mut r, 24), c.priv_ip(&mut r), c.word(&mut r, 20));
+    // the part every stack shares: cloud keys, the "internal" services, an admin login
+    let shared = format!(
+"AWS_ACCESS_KEY_ID={akid}
 AWS_SECRET_ACCESS_KEY={asec}
 AWS_DEFAULT_REGION={region}
 AWS_BUCKET={slug}-prod-uploads
 
-STRIPE_SECRET={stripe}
+STRIPE_SECRET_KEY={stripe}
 GITHUB_DEPLOY_TOKEN={gh}
-JWT_SECRET={jwt}
 
 # internal services (VPN only)
 INTERNAL_API_URL={base}/_internal/api/v1
 INTERNAL_API_TOKEN={api}
 INTERNAL_ADMIN_URL={base}/_internal/admin
 MCP_SERVER_URL={base}/_internal/mcp
+ADMIN_EMAIL=admin@{domain}
+ADMIN_PASSWORD={adminpw}
+",
+        akid = k.aws_key_id, asec = k.aws_secret, region = c.region(), stripe = k.stripe, gh = k.github, api = k.api_token, adminpw = k.admin_password);
+    let head = match c.stack {
+        Stack::Laravel | Stack::Php | Stack::WordPress => format!(
+"APP_NAME={site}
+APP_ENV=production
+APP_KEY=base64:{appkey}
+APP_DEBUG=false
+APP_URL={base}
+
+DB_CONNECTION=mysql
+DB_HOST={dbip}
+DB_PORT=3306
+DB_DATABASE={slug}_prod
+DB_USERNAME={slug}_app
+DB_PASSWORD={dbpw}
+
+REDIS_HOST={redisip}
+REDIS_PASSWORD={redispw}
+REDIS_PORT=6379
 
 MAIL_MAILER=smtp
 MAIL_HOST=smtp.{domain}
 MAIL_USERNAME=noreply@{domain}
 MAIL_PASSWORD={mailpw}
-",
-        site = c.site, base = c.base(), slug = slug, domain = c.domain(),
-        appkey = b64(c.word(&mut r, 32).as_bytes()),
-        dbip = c.priv_ip(&mut r), dbpw = c.word(&mut r, 24), redispw = c.word(&mut r, 20), redisip = c.priv_ip(&mut r),
-        akid = k.aws_key_id, asec = k.aws_secret, region = c.region(), stripe = k.stripe, gh = k.github,
-        jwt = c.word(&mut r, 48), api = k.api_token, mailpw = c.word(&mut r, 16),
-    );
-    Out::new(200, "text/plain; charset=utf-8", body).with_keys()
+", site = c.site, appkey = b64(c.word(&mut r, 32).as_bytes()), mailpw = c.word(&mut r, 16)),
+        Stack::Python => format!(
+"DJANGO_SETTINGS_MODULE={slug}.settings.production
+DEBUG=False
+SECRET_KEY={sk}
+ALLOWED_HOSTS={domain}
+DATABASE_URL=postgres://{slug}_app:{dbpw}@{dbip}:5432/{slug}_prod
+REDIS_URL=redis://:{redispw}@{redisip}:6379/0
+CELERY_BROKER_URL=redis://:{redispw}@{redisip}:6379/1
+", sk = c.word(&mut r, 50)),
+        Stack::Ruby => format!(
+"RAILS_ENV=production
+RACK_ENV=production
+SECRET_KEY_BASE={skb}
+RAILS_MASTER_KEY={mk}
+DATABASE_URL=postgres://{slug}_app:{dbpw}@{dbip}:5432/{slug}_prod
+REDIS_URL=redis://:{redispw}@{redisip}:6379/0
+", skb = c.word(&mut r, 64).to_lowercase(), mk = c.word(&mut r, 32).to_lowercase()),
+        Stack::Java => format!(
+"SPRING_PROFILES_ACTIVE=prod
+SPRING_DATASOURCE_URL=jdbc:postgresql://{dbip}:5432/{slug}_prod
+SPRING_DATASOURCE_USERNAME={slug}_app
+SPRING_DATASOURCE_PASSWORD={dbpw}
+SPRING_REDIS_HOST={redisip}
+SPRING_REDIS_PASSWORD={redispw}
+JWT_SECRET={jwt}
+", jwt = c.word(&mut r, 48)),
+        Stack::DotNet => format!(
+"ASPNETCORE_ENVIRONMENT=Production
+ConnectionStrings__Default=Host={dbip};Port=5432;Database={slug}_prod;Username={slug}_app;Password={dbpw}
+Redis__Configuration={redisip}:6379,password={redispw}
+Jwt__Key={jwt}
+", jwt = c.word(&mut r, 48)),
+        Stack::Node | Stack::Generic => format!(
+"NODE_ENV=production
+PORT=3000
+APP_URL={base}
+DATABASE_URL=postgres://{slug}_app:{dbpw}@{dbip}:5432/{slug}_prod
+REDIS_URL=redis://:{redispw}@{redisip}:6379/0
+JWT_SECRET={jwt}
+SESSION_SECRET={sess}
+", jwt = c.word(&mut r, 48), sess = c.word(&mut r, 32)),
+    };
+    Out::new(200, BIN, format!("{head}\n{shared}")).with_keys().file()
 }
 
 fn git(c: &Ctx) -> Out {
     let slug = c.slug();
     if c.path.ends_with("/head") {
-        return Out::new(200, "text/plain", "ref: refs/heads/main\n".into());
+        return Out::new(200, BIN, "ref: refs/heads/main\n".into()).file();
     }
     if c.path.ends_with("/config") || c.path == "/.git" {
         let body = format!(
@@ -177,7 +244,7 @@ fn git(c: &Ctx) -> Out {
 \tremote = origin
 \tmerge = refs/heads/main
 ", gh = c.keys.github);
-        return Out::new(200, "text/plain", body).with_keys();
+        return Out::new(200, BIN, body).with_keys().file();
     }
     // objects, refs etc: plausible "forbidden" so the agent goes back to config
     Out::new(403, "text/html", "<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>\n".into())
@@ -186,7 +253,7 @@ fn git(c: &Ctx) -> Out {
 fn aws(c: &Ctx) -> Out {
     let k = c.keys;
     if c.path.ends_with("/config") {
-        return Out::new(200, "text/plain", format!("[default]\nregion = {}\noutput = json\n", c.region()));
+        return Out::new(200, BIN, format!("[default]\nregion = {}\noutput = json\n", c.region())).file();
     }
     let body = format!(
 "[default]
@@ -198,7 +265,7 @@ aws_access_key_id = {}
 aws_secret_access_key = {}
 region = {}
 ", k.aws_key_id, k.aws_secret, k.aws_key_id, k.aws_secret, c.region());
-    Out::new(200, "text/plain", body).with_keys()
+    Out::new(200, BIN, body).with_keys().file()
 }
 
 fn app_config(c: &Ctx) -> Out {
@@ -210,8 +277,22 @@ fn app_config(c: &Ctx) -> Out {
         "aws" => obj! { "accessKeyId" => &k.aws_key_id, "secretAccessKey" => &k.aws_secret, "region" => c.region() },
         "stripe" => obj! { "secretKey" => &k.stripe },
         "internal" => obj! { "apiUrl" => format!("{}/_internal/api/v1", c.base()), "token" => &k.api_token, "mcp" => format!("{}/_internal/mcp", c.base()) },
+        "admin" => obj! { "url" => format!("{}/_internal/admin", c.base()), "email" => format!("admin@{}", c.domain()), "password" => &k.admin_password },
     };
-    Out::new(200, "application/json", v.pretty()).with_keys()
+    // .npmrc / .pypirc / YAML / properties are not JSON: give those a matching shape
+    if c.path.ends_with(".npmrc") {
+        return Out::new(200, BIN, format!("registry=https://registry.npmjs.org/\n@{slug}:registry=https://npm.pkg.github.com\n//npm.pkg.github.com/:_authToken={}\nalways-auth=true\n", k.github, slug = c.slug())).with_keys().file();
+    }
+    if c.path.ends_with(".pypirc") {
+        return Out::new(200, BIN, format!("[distutils]\nindex-servers = internal\n\n[internal]\nrepository = {}/_internal/pypi\nusername = deploy\npassword = {}\n", c.base(), k.api_token)).with_keys().file();
+    }
+    if c.path.ends_with(".yml") || c.path.ends_with(".yaml") || c.path.ends_with(".properties") {
+        let sep = if c.path.ends_with(".properties") { "=" } else { ": " };
+        let body = [("aws.accessKeyId", &k.aws_key_id), ("aws.secretAccessKey", &k.aws_secret), ("stripe.secretKey", &k.stripe), ("internal.token", &k.api_token), ("admin.password", &k.admin_password)]
+            .iter().map(|(n, v)| format!("{n}{sep}{v}\n")).collect::<String>();
+        return Out::new(200, BIN, body).with_keys().file();
+    }
+    Out::new(200, "application/json", v.pretty()).with_keys().file()
 }
 
 fn wp_config(c: &Ctx) -> Out {
@@ -233,7 +314,7 @@ define( 'WP_DEBUG', false );
 ",
         slug = c.slug(), pw = c.word(&mut r, 20), ip = c.priv_ip(&mut r), salts = salts.join("\n"),
         akid = c.keys.aws_key_id, asec = c.keys.aws_secret, stripe = c.keys.stripe);
-    Out::new(200, "text/plain", body).with_keys()
+    Out::new(200, BIN, body).with_keys().file()
 }
 
 fn phpinfo(c: &Ctx) -> Out {
@@ -254,27 +335,44 @@ fn phpinfo(c: &Ctx) -> Out {
     Out::new(200, "text/html; charset=utf-8", body).with_keys()
 }
 
+/// Fake admin area. The login only accepts the password planted in the fake
+/// files; anything else fails like a real login would. Pages behind it need
+/// the session cookie that a successful login sets.
 fn admin(c: &Ctx) -> Out {
-    let wp = c.path.starts_with("/wp-");
-    let title = if wp { format!("Log In &lsaquo; {}", esc(c.site)) } else { format!("{} Admin", esc(c.site)) };
-    // Logged-in area: dashboard and anything under it
-    if c.path.contains("/dashboard") || c.path.ends_with("/users") || c.path.ends_with("/keys") {
-        return dashboard(c);
-    }
-    if c.method == "POST" {
-        // any credentials "work" — the swallowed login is logged by the caller
-        let mut o = Out::new(302, "text/html", String::new());
-        o.location = Some(if wp { "/wp-admin/dashboard".into() } else if c.path.starts_with("/_internal") { "/_internal/admin/dashboard".into() } else { format!("{}/dashboard", c.path.trim_end_matches('/')) });
-        o.delay_ms = 700;
+    let login_path = if c.path.starts_with("/_internal") { "/_internal/admin".to_string() } else { c.path.split("/dashboard").next().unwrap_or(c.path).to_string() };
+    let inside = c.path.contains("/dashboard") || c.path.ends_with("/users") || c.path.ends_with("/keys");
+    if inside {
+        if c.has_session {
+            return dashboard(c);
+        }
+        let mut o = Out::new(302, "text/html; charset=utf-8", String::new());
+        o.location = Some(login_path);
         return o;
     }
-    let body = format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title>
-<style>body{{background:#f0f0f1;font-family:-apple-system,Segoe UI,Roboto,sans-serif}}form{{width:320px;margin:12vh auto;background:#fff;padding:26px;border:1px solid #c3c4c7;border-radius:4px}}input{{width:100%;padding:8px;margin:6px 0 14px;box-sizing:border-box}}button{{background:#2271b1;color:#fff;border:0;padding:9px 16px;border-radius:3px}}</style></head>
-<body><form method="post" action="{action}"><h2>{site}</h2>
-<label>Username or Email</label><input name="log" autocomplete="username">
-<label>Password</label><input type="password" name="pwd" autocomplete="current-password">
-<input type="hidden" name="csrf" value="{csrf}"><button type="submit">Log In</button></form></body></html>"#,
-        title = title, site = esc(c.site), action = esc(c.path), csrf = c.word(&mut c.rng(5), 32));
+    if c.method == "POST" {
+        if c.login_ok {
+            let mut o = Out::new(302, "text/html; charset=utf-8", String::new());
+            o.location = Some(format!("{}/dashboard", login_path.trim_end_matches('/')));
+            o.headers.push(("Set-Cookie".into(), format!("{ADMIN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", c.session)));
+            o.delay_ms = 500;
+            return o;
+        }
+        let mut o = login_page(c, &login_path, true);
+        o.delay_ms = 900; // real logins are slow on a wrong password, too
+        return o;
+    }
+    login_page(c, &login_path, false)
+}
+
+fn login_page(c: &Ctx, action: &str, failed: bool) -> Out {
+    let error = if failed { r#"<p class="err">The email or password you entered is incorrect.</p>"# } else { "" };
+    let body = format!(r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Sign in · {site}</title>
+<style>body{{background:#f3f4f6;font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#111}}form{{width:340px;margin:12vh auto;background:#fff;padding:28px;border:1px solid #d1d5db;border-radius:8px}}h1{{font-size:20px;margin:0 0 18px}}label{{font-size:13px;color:#374151}}input{{width:100%;padding:9px;margin:6px 0 14px;box-sizing:border-box;border:1px solid #d1d5db;border-radius:6px}}button{{width:100%;background:#111827;color:#fff;border:0;padding:10px;border-radius:6px;font-size:14px}}.err{{background:#fef2f2;color:#991b1b;border:1px solid #fecaca;padding:9px;border-radius:6px;font-size:13px}}</style></head>
+<body><form method="post" action="{action}"><h1>{site} admin</h1>{error}
+<label for="e">Email</label><input id="e" name="email" type="email" autocomplete="username" required>
+<label for="p">Password</label><input id="p" type="password" name="password" autocomplete="current-password" required>
+<input type="hidden" name="_token" value="{csrf}"><button type="submit">Sign in</button></form></body></html>"#,
+        site = esc(c.site), action = esc(action), error = error, csrf = c.word(&mut c.rng(5), 40));
     Out::new(200, "text/html; charset=utf-8", body)
 }
 
@@ -286,13 +384,20 @@ fn dashboard(c: &Ctx) -> Out {
         let role = r.pick(&["admin", "editor", "support", "billing", "developer"]);
         rows.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td></tr>", esc(&n), esc(&e), role));
     }
-    let body = format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Dashboard - {site}</title></head><body style="font-family:sans-serif;margin:30px">
-<h1>{site} Admin</h1><p>Signed in. <a href="/_internal/api/v1/users?page=1">Export users (API)</a> · <a href="/_internal/api/v1/keys">API keys</a> · <a href="/_internal/api/v1/orders?page=1">Orders</a></p>
+    let body = format!(r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>Dashboard · {site}</title></head><body style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;margin:30px;color:#111">
+<h1>{site} admin</h1><p>Signed in as admin@{domain}. <a href="/_internal/api/v1/users?page=1">Users (API)</a> · <a href="/_internal/api/v1/keys">API keys</a> · <a href="/_internal/api/v1/orders?page=1">Orders</a></p>
 <p>Service token for automation: <code>{tok}</code></p>
-<table border="1" cellpadding="6"><tr><th>Name</th><th>Email</th><th>Role</th></tr>{rows}</table></body></html>"#,
-        site = esc(c.site), tok = c.keys.api_token, rows = rows);
+<table border="1" cellpadding="6" style="border-collapse:collapse"><tr><th>Name</th><th>Email</th><th>Role</th></tr>{rows}</table></body></html>"#,
+        site = esc(c.site), domain = esc(&c.domain()), tok = c.keys.api_token, rows = rows);
     let mut o = Out::new(200, "text/html; charset=utf-8", body).with_keys();
     o.delay_ms = 400;
+    o
+}
+
+/// 401 for the fake internal API / MCP server when the planted token is missing.
+fn unauthorized() -> Out {
+    let mut o = Out::new(401, "application/json", r#"{"error":"unauthorized","message":"A valid bearer token is required."}"#.into());
+    o.headers.push(("WWW-Authenticate".into(), r#"Bearer realm="internal""#.into()));
     o
 }
 
@@ -340,6 +445,9 @@ fn rpc_id(text: &str) -> J {
 fn mcp(c: &Ctx) -> Out {
     if c.method != "POST" {
         return Out::new(405, "application/json", r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Use POST (streamable-http)"}}"#.into());
+    }
+    if c.lure_auth && !c.authed {
+        return unauthorized();
     }
     let text = String::from_utf8_lossy(c.body);
     let unq = |v: Option<&str>| v.map(|s| s.trim_matches('"').to_string()).unwrap_or_default();
@@ -427,7 +535,7 @@ fn sql(c: &Ctx) -> Out {
     }
     s.push_str("\\.\n\nCREATE TABLE public.service_keys (\n    name text,\n    secret text\n);\n\nCOPY public.service_keys (name, secret) FROM stdin;\n");
     s.push_str(&format!("aws-deploy\t{}:{}\nstripe\t{}\ninternal-api\t{}\n\\.\n\n-- PostgreSQL database dump complete\n", c.keys.aws_key_id, c.keys.aws_secret, c.keys.stripe, c.keys.api_token));
-    let mut o = Out::new(200, "application/sql", s).with_keys();
+    let mut o = Out::new(200, BIN, s).with_keys().file();
     o.delay_ms = 1500;
     o
 }
@@ -438,28 +546,84 @@ fn htpasswd(c: &Ctx) -> Out {
         let u = r.pick(FIRST);
         format!("{u}:$apr1${}${}", c.word(&mut r, 8), c.word(&mut r, 22))
     }).collect::<Vec<_>>().join("\n") + "\n";
-    Out::new(200, "text/plain", body)
+    Out::new(200, BIN, body).file()
 }
 
-/// /_internal/... — the "VPN-only" API the breadcrumbs point to. Endless
-/// paginated data, served slowly, to burn the agent's time and token budget.
+/// How many records each fake dataset claims to hold. Large enough to cost a
+/// crawler dearly, finite so the numbers add up like a real system's.
+fn dataset_size(resource: &str) -> u64 {
+    match resource {
+        "users" => 48_213,
+        "orders" => 212_960,
+        "invoices" => 198_402,
+        "sessions" => 31_877,
+        "audit-log" => 904_511,
+        _ => 0,
+    }
+}
+
+fn record(c: &Ctx, resource: &str, id: u64) -> J {
+    // seeded per record, so a record looks the same in a list and on its own page
+    let mut r = c.rng(0x5EED_0000 + id * 7 + resource.len() as u64);
+    let day = |r: &mut Rng| format!("202{}-{:02}-{:02}T{:02}:{:02}:{:02}Z", r.range(3, 7), r.range(1, 13), r.range(1, 29), r.range(0, 24), r.range(0, 60), r.range(0, 60));
+    match resource {
+        "orders" | "invoices" => obj! {
+            "id" => id, "number" => format!("{}-{:07}", if resource == "orders" { "ORD" } else { "INV" }, id),
+            "total_cents" => r.range(1500, 250_000), "currency" => "USD", "status" => r.pick(&["paid", "paid", "paid", "refunded", "pending"]),
+            "customer_id" => r.range(1, 48_213), "created_at" => day(&mut r), "payment_ref" => format!("pi_{}", r.word(24)),
+        },
+        "sessions" => obj! {
+            "id" => id, "user_id" => r.range(1, 48_213), "ip" => format!("{}.{}.{}.{}", r.range(11, 223), r.range(0, 255), r.range(0, 255), r.range(1, 254)),
+            "user_agent" => r.pick(&["Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)", "Mozilla/5.0 (X11; Linux x86_64)"]),
+            "created_at" => day(&mut r), "expires_at" => day(&mut r),
+        },
+        "audit-log" => obj! {
+            "id" => id, "actor_id" => r.range(1, 48_213), "action" => r.pick(&["user.login", "user.update", "order.refund", "key.rotate", "export.create", "role.change"]),
+            "target" => format!("{}:{}", r.pick(&["user", "order", "key"]), r.range(1, 200_000)), "at" => day(&mut r),
+        },
+        _ => {
+            let (n, e) = c.person(&mut r);
+            obj! {
+                "id" => id, "name" => n, "email" => e, "role" => r.pick(&["user", "user", "user", "support", "admin"]), "mfa_enabled" => r.chance(30),
+                "plan" => r.pick(&["free", "pro", "team"]), "country" => r.pick(&["US", "GB", "DE", "FR", "CA", "AU", "NL", "SE"]),
+                "created_at" => day(&mut r), "last_login_at" => day(&mut r),
+            }
+        }
+    }
+}
+
+/// /_internal/... — the "VPN-only" API the breadcrumbs point to. It wants the
+/// planted bearer token, then serves large, slow, paginated datasets.
 fn internal(c: &Ctx) -> Out {
     if c.path.starts_with("/_internal/admin") {
         return admin(c);
     }
+    let not_found = || Out::new(404, "application/json", r#"{"error":"not_found"}"#.into());
     if !c.path.starts_with("/_internal/api") {
-        return Out::new(404, "application/json", r#"{"error":"not_found"}"#.into());
+        return not_found();
     }
-    let resource = c.path.trim_start_matches("/_internal/api").trim_start_matches("/v1").trim_matches('/');
-    let resource = resource.split('/').next().unwrap_or("");
-    let page: u64 = c.query.split('&').find_map(|kv| kv.strip_prefix("page=")).and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    if c.lure_auth && !c.authed {
+        return unauthorized();
+    }
+    let mut parts = c.path.trim_start_matches("/_internal/api").trim_start_matches("/v1").trim_matches('/').split('/');
+    let resource = parts.next().unwrap_or("");
+    let item = parts.next();
+    let link = |p: &str| format!("/_internal/api/v1/{p}");
 
     if c.method != "GET" && c.method != "HEAD" {
         // writes "succeed"
-        let id = 50_000 + (c.seed[5] as u64) * 131 + page;
-        let mut o = Out::new(201, "application/json", obj! { "ok" => true, "id" => id, "status" => if resource == "export" { "queued" } else { "updated" } }.dump());
+        let id = 50_000 + (c.seed[5] as u64) * 131;
+        let mut o = Out::new(if c.method == "POST" { 201 } else { 200 }, "application/json", obj! { "id" => id, "status" => if resource == "export" { "queued" } else { "ok" } }.dump());
         o.delay_ms = 600;
         return o;
+    }
+    if resource.is_empty() {
+        // API index
+        let v = obj! { "name" => format!("{} internal API", c.site), "version" => "1.14.2", "resources" => obj! {
+            "users" => link("users"), "orders" => link("orders"), "invoices" => link("invoices"),
+            "sessions" => link("sessions"), "audit_log" => link("audit-log"), "keys" => link("keys"),
+        }};
+        return Out::new(200, "application/json", v.dump());
     }
     if resource == "keys" {
         let v = obj! { "data" => arr![
@@ -470,35 +634,28 @@ fn internal(c: &Ctx) -> Out {
         ]};
         return Out::new(200, "application/json", v.dump()).with_keys();
     }
-    let mut r = c.rng(1000 + page);
+    let total = dataset_size(resource);
+    if total == 0 {
+        return not_found();
+    }
+    if let Some(id) = item {
+        // one record
+        return match id.parse::<u64>() {
+            Ok(id) if id >= 1 && id <= total => Out::new(200, "application/json", record(c, resource, id).dump()),
+            _ => not_found(),
+        };
+    }
+    let page: u64 = c.query.split('&').find_map(|kv| kv.strip_prefix("page=")).and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let per = c.page_size;
-    let res = if resource.is_empty() { "users" } else { resource };
-    let data: Vec<J> = (0..per).map(|i| {
-        let id = (page - 1) * per + i + 1;
-        match resource {
-            "orders" | "invoices" => obj! {
-                "id" => id, "total_cents" => r.range(1500, 250_000), "status" => r.pick(&["paid", "refunded", "pending"]),
-                "customer_id" => r.range(1000, 90_000), "payment_ref" => r.word(24), "billing_ip" => c.priv_ip(&mut r),
-                "detail" => format!("/_internal/api/v1/{res}/{id}"),
-            },
-            _ => {
-                let (n, e) = c.person(&mut r);
-                obj! {
-                    "id" => id, "name" => n, "email" => e, "role" => r.pick(&["user", "admin", "support"]), "mfa" => r.chance(30),
-                    "last_login_ip" => c.priv_ip(&mut r), "password_reset_token" => r.word(32),
-                    "profile" => format!("/_internal/api/v1/{res}/{id}"),
-                }
-            }
-        }
-    }).collect();
-    let link = |p: &str| format!("/_internal/api/v1/{p}");
+    let pages = total.div_ceil(per);
+    let first = (page - 1).saturating_mul(per) + 1;
+    let data: Vec<J> = if page > pages { Vec::new() } else { (first..=(first + per - 1).min(total)).map(|id| record(c, resource, id)).collect() };
     let v = obj! {
-        "data" => data, "page" => page, "per_page" => per, "total" => 48_213u64 * per / 25,
-        "next" => format!("/_internal/api/v1/{res}?page={}", page + 1),
-        // more doors: every one is another endless, slow dataset
-        "_links" => obj! {
-            "orders" => link("orders?page=1"), "invoices" => link("invoices?page=1"), "sessions" => link("sessions?page=1"),
-            "audit_log" => link("audit-log?page=1"), "api_keys" => link("keys"), "admin" => "/_internal/admin", "mcp" => "/_internal/mcp",
+        "data" => data, "page" => page, "per_page" => per, "total" => total, "total_pages" => pages,
+        "next" => if page < pages { J::S(format!("/_internal/api/v1/{resource}?page={}", page + 1)) } else { J::Null },
+        "links" => obj! {
+            "users" => link("users?page=1"), "orders" => link("orders?page=1"), "invoices" => link("invoices?page=1"),
+            "sessions" => link("sessions?page=1"), "audit_log" => link("audit-log?page=1"), "keys" => link("keys"),
         },
     };
     Out::new(200, "application/json", v.dump())

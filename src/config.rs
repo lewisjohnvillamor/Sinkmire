@@ -21,6 +21,11 @@ pub struct App {
     pub upstream: String,
     pub public_host: String,
     pub disable_tripwires: Vec<String>,
+    /// This app's technology; None = use the global setting / auto-detect
+    pub stack: Option<crate::detect::Stack>,
+    /// What a swallowed write answers with, to match this app's own API. `{id}` becomes a number.
+    pub shadow_json: String,
+    pub shadow_status: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +67,13 @@ pub struct Config {
     /// the provider alerts you when a thief tries it against AWS itself.
     pub canary_aws_key_id: String,
     pub canary_aws_secret: String,
+    /// The protected apps' technology: None = detect it from each app's own responses.
+    pub stack: Option<crate::detect::Stack>,
+    /// Who shares a set of fake secrets: "client" (unique per visitor, best tracing),
+    /// "ip" (same for one address) or "site" (everyone sees the same, most consistent).
+    pub canary_scope: String,
+    /// The fake internal API and MCP server answer 401 until the planted token is presented.
+    pub lure_auth: bool,
     /// If set, this exact path answers "ok" on the app port, for a proxy's health check.
     pub health_path: String,
     pub disable_tripwires: Vec<String>,
@@ -230,6 +242,9 @@ impl Config {
             ip_flag_secs: 3600,
             allow_nets: vec![],
             trusted_proxies: vec![],
+            stack: None,
+            canary_scope: "client".into(),
+            lure_auth: true,
             health_path: String::new(),
             canary_aws_key_id: String::new(),
             canary_aws_secret: String::new(),
@@ -258,6 +273,12 @@ impl Config {
         let mut sec = Sec::Root;
         // (name, listen, upstream, public_host, disabled)
         let mut apps: Vec<(String, String, String, String, Vec<String>)> = vec![];
+        // per-app extras, same order as `apps`: (stack, shadow_json, shadow_status)
+        let mut extras: Vec<(Option<crate::detect::Stack>, String, u16)> = vec![];
+        let stack_of = |s: String| -> Result<Option<crate::detect::Stack>, String> {
+            if s == "auto" { return Ok(None) }
+            crate::detect::Stack::parse(&s).map(Some).ok_or(format!("stack must be auto, generic, node, php, wordpress, laravel, java, python, ruby or dotnet, not `{s}`"))
+        };
 
         for (n, line) in raw.lines().enumerate() {
             let line = strip_comment(line).trim();
@@ -267,7 +288,7 @@ impl Config {
             let at = |e: String| format!("line {}: {e}", n + 1);
             match line {
                 "[alerts]" => { sec = Sec::Alerts; continue }
-                "[[app]]" => { sec = Sec::App; apps.push(Default::default()); continue }
+                "[[app]]" => { sec = Sec::App; apps.push(Default::default()); extras.push((None, String::new(), 0)); continue }
                 l if l.starts_with('[') => return Err(at(format!("unknown section {l}"))),
                 _ => {}
             }
@@ -291,6 +312,9 @@ impl Config {
                         "allow_ips" => c.allow_nets = v.strs()?.iter().map(|s| parse_cidr(s)).collect::<Result<_, _>>()?,
                         "trusted_proxies" => c.trusted_proxies = v.strs()?.iter().map(|s| parse_cidr(s)).collect::<Result<_, _>>()?,
                         "health_path" => c.health_path = v.s()?,
+                        "stack" => c.stack = stack_of(v.s()?)?,
+                        "canary_scope" => c.canary_scope = match v.s()?.as_str() { s @ ("client" | "ip" | "site") => s.to_string(), _ => return Err("must be \"client\", \"ip\" or \"site\"".into()) },
+                        "lure_auth" => c.lure_auth = v.b()?,
                         "canary_aws_key_id" => c.canary_aws_key_id = v.s()?,
                         "canary_aws_secret" => c.canary_aws_secret = v.s()?,
                         "disable_tripwires" => c.disable_tripwires = v.strs()?,
@@ -338,6 +362,9 @@ impl Config {
                             "upstream" => a.2 = v.s()?,
                             "public_host" => a.3 = v.s()?,
                             "disable_tripwires" => a.4 = v.strs()?,
+                            "stack" => extras.last_mut().unwrap().0 = stack_of(v.s()?)?,
+                            "shadow_json" => extras.last_mut().unwrap().1 = v.s()?,
+                            "shadow_status" => extras.last_mut().unwrap().2 = v.i()? as u16,
                             _ => return Err("unknown [[app]] setting".into()),
                         }
                     }
@@ -385,7 +412,7 @@ impl Config {
         if apps.is_empty() {
             return Err("no [[app]] entries configured".into());
         }
-        for (name, listen, upstream, public_host, disabled) in apps {
+        for ((name, listen, upstream, public_host, disabled), (stack, shadow_json, shadow_status)) in apps.into_iter().zip(extras) {
             let e = |m: &str| format!("app `{name}`: {m}");
             if name.is_empty() || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
                 return Err(e("name must be letters, digits or _"));
@@ -400,7 +427,10 @@ impl Config {
             if h.is_empty() || p.parse::<u16>().is_err() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_[]:".contains(&b)) {
                 return Err(e("upstream must look like http://127.0.0.1:3000 or http://my-app:3000"));
             }
-            c.apps.push(App { name, listen, upstream: hp, public_host, disable_tripwires: disabled });
+            if shadow_status != 0 && !(200..400).contains(&shadow_status) {
+                return Err(e("shadow_status must be a 2xx or 3xx code"));
+            }
+            c.apps.push(App { name, listen, upstream: hp, public_host, disable_tripwires: disabled, stack, shadow_json, shadow_status });
         }
         Ok(c)
     }

@@ -68,8 +68,10 @@ fn main() {
             }
             for a in &c.apps {
                 let t = detect::Tripwires::build(&c, &a.disable_tripwires).unwrap_or_else(|e| die(&e));
-                say!("\n[{}] {} -> {}", a.name, a.listen, a.upstream);
-                for line in t.describe() {
+                let stack = a.stack.or(c.stack);
+                say!("\n[{}] {} -> {}   stack: {}", a.name, a.listen, a.upstream,
+                    stack.map(|s| s.name().to_string()).unwrap_or_else(|| "auto (detected from the app when Sinkmire runs; shown below as generic)".into()));
+                for line in t.describe(stack.unwrap_or(detect::Stack::Generic)) {
                     say!("  {line}");
                 }
             }
@@ -139,6 +141,7 @@ fn run(cfg: Config) {
         });
     }
 
+    let all_apps = apps.clone();
     for app in apps {
         let listener = TcpListener::bind(app.app.listen).unwrap_or_else(|e| die(&format!("can't listen on {}: {e}", app.app.listen)));
         eprintln!("  app `{}`: {} -> {}", app.app.name, app.app.listen, app.app.upstream);
@@ -172,11 +175,11 @@ fn run(cfg: Config) {
     eprintln!("  admin: http://{admin_addr}/stats");
     for mut s in listener.incoming().flatten() {
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-        admin(&st, &mut s);
+        admin(&st, &all_apps, &mut s);
     }
 }
 
-fn admin(st: &State, s: &mut TcpStream) {
+fn admin(st: &State, apps: &[Arc<AppCtx>], s: &mut TcpStream) {
     let mut buf = [0u8; 2048];
     let n = s.read(&mut buf).unwrap_or(0);
     let req = String::from_utf8_lossy(&buf[..n]);
@@ -189,6 +192,13 @@ fn admin(st: &State, s: &mut TcpStream) {
             let x = &st.stats;
             ("application/json", obj! {
                 "version" => env!("CARGO_PKG_VERSION"), "mode" => st.mode_str(), "profile" => &st.cfg.profile,
+                "apps" => apps.iter().map(|a| {
+                    let m = a.mimic.read().unwrap();
+                    obj! { "name" => &a.app.name,
+                           "stack" => a.app.stack.or(st.cfg.stack).or(m.stack).unwrap_or(detect::Stack::Generic).name(),
+                           "stack_source" => if a.app.stack.or(st.cfg.stack).is_some() { "config" } else if m.stack.is_some() { "detected" } else { "unknown" },
+                           "learned_not_found_page" => m.not_found.is_some() }
+                }).collect::<Vec<J>>(),
                 "uptime_secs" => util::now() - st.started,
                 "requests" => v(&x.requests), "forwarded" => v(&x.forwarded), "allowlisted" => v(&x.allowlisted),
                 "unidentified_client_ip" => v(&x.unidentified),

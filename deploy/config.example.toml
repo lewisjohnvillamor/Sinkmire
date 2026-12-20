@@ -32,6 +32,25 @@ profile = "standard"
 # max_tarpit = 200
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Believability: make the bait fit YOUR app.
+#
+# stack: what the app is built with. Bait that belongs to another technology is
+# never served (a Node app answering /wp-login.php gives the game away); it still
+# flags whoever asks, and the app's own "not found" page answers.
+#   "auto" detects it from the app's responses (see `curl localhost:9099/stats`).
+#   Or set: generic node php wordpress laravel java python ruby dotnet
+stack = "auto"
+# Who shares one set of fake secrets:
+#   "client" = unique per visitor (best tracing; two visitors can notice they differ)
+#   "ip"     = one set per address
+#   "site"   = everyone sees the same secrets (most consistent; tracing via the event log)
+canary_scope = "client"
+# The fake internal API and MCP server answer 401 until the token planted in the
+# fake files is presented — like a real API, and using it is itself an alert.
+lure_auth = true
+# ---------------------------------------------------------------------------
+
 # Header nginx puts the real client IP in. The installer's nginx setup sends X-Real-IP.
 ip_header = "x-real-ip"
 # Leave false when you installed with --cloudflare (nginx already restores the real IP).
@@ -100,4 +119,8 @@ name = "web"
 listen = "127.0.0.1:8101"
 upstream = "http://127.0.0.1:3000"
 # public_host = "example.com"   # your domain, used inside decoys
+# stack = "node"                # this app's technology, if it differs from the global setting
+# What a swallowed write answers, so it matches this app's own API ({id} becomes a number):
+# shadow_json = "{\"data\":{\"id\":{id},\"status\":\"created\"}}"
+# shadow_status = 201
 # disable_tripwires = []        # per-app
