@@ -6,7 +6,7 @@ On a plain server, nginx on the host sends traffic to Sinkmire and `install.sh` 
 visitor ─► Cloudflare (optional) ─► Traefik (coolify-proxy) ─► sinkmire:8101 ─► app:3000
 ```
 
-> Status: the Sinkmire behaviour below (trusted proxies, finding the app again after a redeploy, health checks) is covered by tests. The Coolify and Traefik wiring has not yet been run on a live Coolify server. Try it on a non-production app first.
+> Status: the Sinkmire behaviour below (trusted proxies, finding the app again after a redeploy, health checks) is covered by tests. The "existing app" setup in section 4b runs in front of two production APIs on Coolify (Traefik v3.6), including the fail-open test. Sections 1 and 4 (Compose resource with the domain moved to Sinkmire) have not yet been run on a live server: try them on a non-production app first.
 
 ## 1. Deploy Sinkmire next to the app
 
@@ -45,6 +45,55 @@ With the setup above, if the Sinkmire container is down, the site is down until 
 3. Remove the domain from the `sinkmire` service in Coolify, so the file's router is the only one for that hostname.
 
 This is file-based proxy configuration, which Coolify keeps separate from the labels it generates.
+
+## 4b. An app that already runs in Coolify (keep its settings)
+
+Sections 1 and 4 have you move the domain from the app to Sinkmire. For an app that is already live you can leave the app exactly as it is in Coolify and add Sinkmire beside it instead. Nothing in the app's Coolify settings changes except, for some apps, one network alias (step 2 below), and deleting one file undoes everything.
+
+```
+visitor ─► Traefik ─► [route file] ─► sinkmire:8101 ─► app
+                           └─ if Sinkmire fails its health check ─► Coolify's own route to the app
+```
+
+1. **Run Sinkmire as a container on the proxy's network**, with a config file and a host directory for its events (so a log shipper on the host can read them):
+
+   ```bash
+   install -d -m 0750 -o root -g 65534 /etc/sinkmire
+   install -d -m 0750 -o 65534 -g 65534 /var/lib/sinkmire
+   # write /etc/sinkmire/config.toml (see section 2 and the notes below), chown root:65534, chmod 0640
+   docker run -d --name sinkmire --restart unless-stopped --network coolify \
+     --memory 512m --log-opt max-size=20m --log-opt max-file=3 \
+     -v /etc/sinkmire:/etc/sinkmire:ro -v /var/lib/sinkmire:/var/lib/sinkmire \
+     ghcr.io/lewisjohnvillamor/sinkmire:latest run -c /etc/sinkmire/config.toml
+   ```
+
+   If the app is a Compose resource, also attach Sinkmire to that resource's network (`docker network connect <network> sinkmire`) so it can use the service name.
+
+2. **Give `upstream` a name that survives redeploys.**
+   - *Compose resource:* the service name (e.g. `http://api:8382`) is stable. Use it.
+   - *Single-container app (Dockerfile, Nixpacks, image):* Coolify names the container `<uuid>-<timestamp>`, so the name changes on every deploy and Sinkmire would lose the app. Add a **network alias** in the app's settings (Coolify: *Network Aliases*; database column `applications.custom_network_aliases`), redeploy once, then use `upstream = "http://<alias>:<port>"`. If you write the column directly, the value must be a JSON list such as `["my-app-api"]`: a plain string is silently ignored and the container gets no alias.
+
+   Check from the proxy network before routing any traffic:
+   `docker run --rm --network coolify --entrypoint sh ghcr.io/lewisjohnvillamor/sinkmire:latest -c 'curl -s -o /dev/null -w "%{http_code}\n" http://<alias>:<port>/'`
+
+3. **Add the route file** [`deploy/coolify/traefik-existing-app.yaml`](../deploy/coolify/traefik-existing-app.yaml) under **Servers → your server → Proxy → Dynamic Configurations** (or as a file in `/data/coolify/proxy/dynamic/`). It differs from section 4's file in three ways:
+   - `priority: 10000`, so it wins over the router Coolify generates for the same hostname. The domain stays on the app in Coolify.
+   - The fallback is **Coolify's own service for the app** (`https-0-<uuid>@docker`, or `https-0-<uuid>-<service>-<id>@docker` for a Compose service; read the exact name from the app container's `traefik.http.services.*` labels). It follows redeploys by itself.
+   - It reuses the compression middleware Coolify already defines for the app (e.g. `gzip@docker`), so responses stay compressed.
+
+   List **only hostnames that have DNS records**. Traefik asks Let's Encrypt for one certificate covering every hostname in the rule, and a name without DNS makes every attempt fail (failed validations also count against Let's Encrypt's rate limits).
+
+4. **Check it:** a page or API call answers as before, WebSockets still upgrade (`101`), and the stats count requests (`docker exec sinkmire curl -s localhost:9099/stats`). Then test fail-open: `docker stop sinkmire`, keep requesting the site (expect at most a few seconds of 502 until the health check notices), `docker start sinkmire`.
+
+To undo, delete the route file: Traefik reloads it at once and Coolify's own route takes over.
+
+**Config notes for this setup**
+
+- `behind_cloudflare = true` is safe only if the server refuses web traffic that does not come from Cloudflare. Check from outside: `curl -k https://<server-ip>/` should time out or be refused.
+- `trusted_proxies` must include the proxy network (Coolify uses `10.0.0.0/8` by default).
+- `upstream_timeout_secs` defaults to 120. Raise it if the app has slow endpoints (reports, exports), or those requests are cut off.
+- Add the server's own public IP, and any uptime monitor, to `allow_ips`: health checks that go out through Cloudflare and back count as visitors.
+- Pick a `profile` and container CPU/memory limits that fit what is left on the server after the app.
 
 ## 5. Checking on it
 

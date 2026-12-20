@@ -24,11 +24,57 @@ CF=0
 PROFILE=""
 NGINX_CF=/etc/nginx/conf.d/sinkmire-cloudflare-realip.conf
 MODE=observe
-SITE="$(hostname -s)"
+SITE="$(hostname -s 2>/dev/null || hostname)"
 
 c_ok()   { printf '\033[32m✔\033[0m %s\n' "$*"; }
 c_warn() { printf '\033[33m!\033[0m %s\n' "$*"; }
 c_err()  { printf '\033[31m✘\033[0m %s\n' "$*" >&2; }
+
+# ---------- nginx helpers (also used by tests/install-nginx.sh) ----------
+# Names of nginx `upstream` blocks whose servers are all 127.0.0.1:<port> or
+# localhost:<port>, e.g. `upstream app { server 127.0.0.1:3000; keepalive 32; }`.
+# A site that does `proxy_pass http://app;` reaches the app through such a block.
+# Blocks that also list other servers (real load balancing) are left alone.
+nginx_upstreams_for_port() {
+  local port=$1 f; shift
+  for f in "$@"; do
+    # one statement per line, so `upstream x { server ...; }` on one line works too
+    sed 's/[{};]/&\n/g' "$f" 2>/dev/null | awk -v p="$port" '
+      match($0, /^[[:space:]]*upstream[[:space:]]+[A-Za-z0-9_.-]+/) {
+        name = substr($0, RSTART, RLENGTH); sub(/^[[:space:]]*upstream[[:space:]]+/, "", name)
+        inup = 1; ok = 1; n = 0; next
+      }
+      inup && /^[[:space:]]*server[[:space:]]/ {
+        n++
+        if ($0 !~ ("server[[:space:]]+(127\\.0\\.0\\.1|localhost):" p "([[:space:];]|$)")) ok = 0
+      }
+      inup && /}/ { if (ok && n > 0 && name !~ /^sinkmire_/) print name; inup = 0 }
+    '
+  done | sort -u
+}
+
+# Extended regex (no capture groups) for the proxy_pass targets that reach the
+# app on <port>: the address itself plus any upstream block naming only it.
+nginx_proxy_targets() {
+  local port=$1; shift
+  local t="127\\.0\\.0\\.1:$port|localhost:$port" u
+  for u in $(nginx_upstreams_for_port "$port" "$@"); do t="$t|${u//./\\.}"; done
+  printf '%s' "$t"
+}
+
+# A site file plus the files its `include` lines pull in (relative to /etc/nginx),
+# so headers set in a shared include (proxy_params and the like) are seen.
+nginx_site_and_includes() {
+  local f=$1 root=${2:-/etc/nginx} inc g
+  echo "$f"
+  grep -Eo '(^|[[:space:];{])include[[:space:]]+[^;]+' "$f" 2>/dev/null | awk '{print $NF}' | while read -r inc; do
+    [[ $inc == /* ]] || inc="$root/$inc"
+    for g in $inc; do [[ -f $g ]] && echo "$g"; done
+  done
+}
+
+# Stop here when sourced by the tests: only the helpers above are wanted.
+[[ ${BASH_SOURCE[0]} != "$0" ]] && return 0
 
 usage() { sed -n '2,14p' "$0"; exit 1; }
 while [[ $# -gt 0 ]]; do
@@ -166,14 +212,20 @@ if [[ $PATCH -eq 1 ]]; then
   changed=0; BACKED=(); need_restart=0
   for pair in "${PAIRS[@]}"; do
     name="${pair%% *}"; hp="${pair#* }"; port="${hp##*:}"
+    # shellcheck disable=SC2086
+    targets=$(nginx_proxy_targets "$port" $(for f in $SITES; do readlink -f "$f"; done))
+    for u in $(nginx_upstreams_for_port "$port" $(for f in $SITES; do readlink -f "$f"; done)); do
+      c_ok "nginx upstream '$u' only points at port $port: its proxy_pass lines move to sinkmire_$name (the block itself is left in place, unused)"
+    done
     for f in $SITES; do
       real="$(readlink -f "$f")"
-      if grep -Eq "proxy_pass[[:space:]]+http://(127\.0\.0\.1|localhost):$port(/[^;]*)?;" "$real"; then
+      if grep -Eq "proxy_pass[[:space:]]+http://($targets)(/[^;]*)?;" "$real"; then
         if [[ ! " ${BACKED[*]} " == *" $real "* ]]; then
           cp -a "$real" "$BK/$(basename "$real")"; BACKED+=("$real"); echo "$real" >> "$BK/manifest"
         fi
-        sed -E -i "s#proxy_pass([[:space:]]+)http://(127\.0\.0\.1|localhost):$port(/[^;]*)?;#proxy_pass\1http://sinkmire_$name\3;#" "$real"
-        if ! grep -qiE 'X-Real-IP|X-Forwarded-For' "$real"; then
+        sed -E -i "s#proxy_pass([[:space:]]+)http://($targets)(/[^;]*)?;#proxy_pass\1http://sinkmire_$name\3;#" "$real"
+        # shellcheck disable=SC2046
+        if ! grep -qiE 'X-Real-IP|X-Forwarded-For' $(nginx_site_and_includes "$real"); then
           if ! grep -q 'proxy_set_header' "$real"; then
             sed -E -i "s#(proxy_pass[[:space:]]+http://sinkmire_$name[^;]*;)#\1 proxy_set_header X-Real-IP \$remote_addr;#" "$real"
             c_ok "added X-Real-IP header in $real"
@@ -193,7 +245,7 @@ if [[ $PATCH -eq 1 ]]; then
   done
   [[ $need_restart -eq 1 ]] && systemctl restart sinkmire
   if [[ $changed -eq 0 ]]; then
-    c_warn "no 'proxy_pass http://127.0.0.1:<port>;' lines found to patch — edit manually (below)"
+    c_warn "no 'proxy_pass http://127.0.0.1:<port>;' (or upstream block for that port) found to patch — edit manually (below)"
   elif nginx -t 2>/dev/null; then
     systemctl reload nginx && c_ok "nginx reloaded (backup of originals: $BK)"
   else

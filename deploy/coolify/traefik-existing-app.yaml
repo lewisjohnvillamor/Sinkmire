@@ -1,0 +1,44 @@
+# Sinkmire in front of an app that already runs in Coolify, WITHOUT changing the
+# app's Coolify settings. See docs/coolify.md, section 4b.
+#
+#   Traefik -> this router -> sinkmire:8101 -> app
+#                     \-> if Sinkmire fails its health check: Coolify's own route to the app
+#
+# Coolify: Servers > your server > Proxy > Dynamic Configurations > add this file
+# (or put it in /data/coolify/proxy/dynamic/). Delete it to undo: Coolify's own
+# router for the hostname takes over again at once.
+#
+# Replace:
+#   example.com            the app's hostname(s). Only names that have DNS records,
+#                          or certificate requests for the whole rule fail.
+#   _hc-CHANGE-ME          the same random health_path as in Sinkmire's config
+#   https-0-APP@docker     Coolify's service for the app, from the app container's
+#                          labels: docker inspect <app-container> | grep traefik.http.services
+#   gzip@docker            the compression middleware Coolify set on the app's https
+#                          router (labels again); remove the two lines if there is none
+#   sinkmire               the Sinkmire container's name on the proxy network
+http:
+  routers:
+    sinkmire-app:
+      rule: Host(`example.com`)
+      entryPoints:
+        - https
+      priority: 10000          # higher than the router Coolify generates for this host
+      tls:
+        certResolver: letsencrypt
+      middlewares:
+        - gzip@docker
+      service: sinkmire-app-failover
+  services:
+    sinkmire-app-failover:
+      failover:
+        service: sinkmire-app-proxy
+        fallback: https-0-APP@docker
+    sinkmire-app-proxy:
+      loadBalancer:
+        healthCheck:
+          path: /_hc-CHANGE-ME
+          interval: 5s
+          timeout: 2s
+        servers:
+          - url: http://sinkmire:8101
