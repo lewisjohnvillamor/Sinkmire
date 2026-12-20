@@ -6,7 +6,9 @@ On a plain server, nginx on the host sends traffic to Sinkmire and `install.sh` 
 visitor ─► Cloudflare (optional) ─► Traefik (coolify-proxy) ─► sinkmire:8101 ─► app:3000
 ```
 
-> Status: the Sinkmire behaviour below (trusted proxies, finding the app again after a redeploy, health checks) is covered by tests. The "existing app" setup in section 4b runs in front of two production APIs on Coolify (Traefik v3.6), including the fail-open test. Sections 1 and 4 (Compose resource with the domain moved to Sinkmire) have not yet been run on a live server: try them on a non-production app first.
+**One command:** `curl -fsSL https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download/install.sh | sudo bash -s -- --traefik --domain api.example.com` (or `npx sinkmire install --traefik --domain api.example.com`) does section 4b below for you: it finds the app behind that hostname, starts Sinkmire beside it and adds the fail-open route. Add `--cloudflare` behind Cloudflare, `--dry-run` to see the plan first. The rest of this page explains what it does and the manual alternatives.
+
+> Status: the Sinkmire behaviour below (trusted proxies, finding the app again after a redeploy, health checks) is covered by tests. The "existing app" setup in section 4b (what `--traefik` does) runs in front of two production APIs on Coolify (Traefik v3.6), installed, uninstalled and reinstalled with `--traefik`, including the fail-open test. Sections 1 and 4 (Compose resource with the domain moved to Sinkmire) have not yet been run on a live server: try them on a non-production app first.
 
 ## 1. Deploy Sinkmire next to the app
 

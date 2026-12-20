@@ -2,6 +2,19 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+- **Coolify / Traefik in one command:** `install.sh --traefik --domain <host>` finds the app behind the hostname from its Traefik labels, starts the Sinkmire container on the app's network, writes a route file that fails over to the app's own route, checks the site through it and removes the route again if the check fails. Stops with the exact Coolify setting to add when a single-container app has no stable network name.
+- **npm:** `npx sinkmire install | configure | status | uninstall` downloads the installer of the matching release (SHA-256 checked) and runs it. Published by the release workflow once an `NPM_TOKEN` secret exists.
+- **Configure by re-running:** `--mode`, `--profile`, `--allow-ip` and the new `--upstream-timeout` change an existing install.
+- `--wazuh` (agent log source, removed again on uninstall), `--dry-run`, `--status`, `--upstream`, `--image`.
+- The release stamps its version into `install.sh`, so `--traefik` runs the container image of the same release.
+
+### Fixed
+- `--cloudflare` added a second real-IP config on servers that already restore the visitor IP: the `real_ip_header` check failed under `pipefail` (`grep -q` closing the pipe early).
+- Uninstalling restores each patched nginx line to its original target (`# sinkmire-was: …`), named upstream blocks included, and removes the X-Real-IP header the installer added. Lines patched by older versions still go back to the app's address.
+
 ## 0.7.0 — 2026-12-20
 
 Believability: the bait now adapts to the app it protects.

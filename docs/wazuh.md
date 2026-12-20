@@ -15,7 +15,7 @@ Sinkmire writes one JSON line per event to `/var/lib/sinkmire/events.jsonl`:
 
 ## 1. Agent
 
-On each server that runs Sinkmire, append [`deploy/wazuh/agent-localfile.xml`](../deploy/wazuh/agent-localfile.xml) to `/var/ossec/etc/ossec.conf`, test and restart:
+`install.sh --wazuh` (or `npx sinkmire install ... --wazuh`) does this step for you, and `uninstall.sh` takes it out again. By hand: on each server that runs Sinkmire, append [`deploy/wazuh/agent-localfile.xml`](../deploy/wazuh/agent-localfile.xml) to `/var/ossec/etc/ossec.conf`, test and restart:
 
 ```bash
 /var/ossec/bin/wazuh-logcollector -t && systemctl restart wazuh-agent

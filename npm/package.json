@@ -1,0 +1,14 @@
+{
+  "name": "sinkmire",
+  "version": "0.0.0-dev",
+  "description": "Install and configure Sinkmire, the deception reverse proxy, on a Linux server in one command (nginx or Coolify/Traefik).",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/lewisjohnvillamor/sinkmire#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/lewisjohnvillamor/sinkmire.git", "directory": "npm" },
+  "bugs": "https://github.com/lewisjohnvillamor/sinkmire/issues",
+  "keywords": ["security", "honeypot", "deception", "reverse-proxy", "nginx", "traefik", "coolify", "waf"],
+  "bin": { "sinkmire": "bin/sinkmire.js" },
+  "files": ["bin", "README.md", "LICENSE"],
+  "os": ["linux"],
+  "engines": { "node": ">=18" }
+}

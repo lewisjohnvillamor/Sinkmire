@@ -18,7 +18,7 @@ One static binary under 1 MB, about 1 MB of RAM when idle. **Zero third-party li
 
 <p align="center"><img src="docs/img/supports.svg" alt="Runs on Ubuntu and Debian, Droplets or any VPS, systemd or Docker, x86-64 and ARM64. Sits behind nginx, Apache, HAProxy, Caddy, Traefik and Coolify, with Cloudflare in front. Alerts through Discord, Slack, Telegram or any JSON webhook. Exports nginx deny lists and WAF IP lists." width="100%"></p>
 
-**Contents:** [Where it sits](#where-it-sits) · [Reverse proxies](#works-behind-any-reverse-proxy) · [Install](#install-on-a-droplet-ubuntudebian--nginx) · [What it does](#what-it-does) · [Believability](#believability) · [Toughness and profiles](#toughness-wasting-bots-time-not-yours) · [Resource limits](#resource-limits-what-an-attacker-cannot-make-you-spend) · [Cloudflare](#behind-cloudflare) · [Real canary keys](#real-canary-keys-optional) · [Operating it](#operating-it) · [Coolify / Docker](#coolify-traefik-and-other-proxies-in-docker) · [Limits](#limits-honest)
+**Contents:** [Where it sits](#where-it-sits) · [Reverse proxies](#works-behind-any-reverse-proxy) · [Install](#install-one-command) · [What it does](#what-it-does) · [Believability](#believability) · [Toughness and profiles](#toughness-wasting-bots-time-not-yours) · [Resource limits](#resource-limits-what-an-attacker-cannot-make-you-spend) · [Cloudflare](#behind-cloudflare) · [Real canary keys](#real-canary-keys-optional) · [Operating it](#operating-it) · [Coolify / Docker](#coolify-traefik-and-other-proxies-in-docker) · [Limits](#limits-honest)
 
 ## Works behind any reverse proxy
 
@@ -28,39 +28,64 @@ Sinkmire speaks plain HTTP on a local port, so any proxy that can forward to it 
 |---|---|---|
 | nginx | automatic, below | tested |
 | HAProxy, Apache httpd | a few lines: [docs/proxies.md](docs/proxies.md) | tested |
-| Traefik / Coolify | [docs/coolify.md](docs/coolify.md) | in production in front of existing Coolify apps (section 4b); the Compose-resource setup is not yet tested live |
+| Traefik / Coolify | `install.sh --traefik` ([docs/coolify.md](docs/coolify.md)) | in production in front of existing Coolify apps; the Compose-resource setup is not yet tested live |
 | Caddy | [docs/proxies.md](docs/proxies.md) | not yet tested |
 
 It does not fit serverless or edge hosting (no server to run on), Windows/IIS, or a site with no reverse proxy in front (Sinkmire does not do TLS).
 
-## Install on a Droplet (Ubuntu/Debian + nginx)
+## Install (one command)
 
-One command on the server. Your app listens on `127.0.0.1:3000`:
+Run it on the server, as root. Everything starts in **observe mode** (log only, the app answers every request) and fails open: if Sinkmire stops, the proxy sends traffic straight to the app.
+
+**nginx on the host** (your app listens on `127.0.0.1:3000`):
 
 ```bash
 curl -fsSL https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download/install.sh \
   | sudo bash -s -- --app web=3000 --patch-nginx
 ```
 
-Nothing to clone or build: it downloads the static binary for your CPU (x86-64 or ARM64), the config template, the service file and the uninstaller from the [latest release](https://github.com/lewisjohnvillamor/sinkmire/releases/latest), verifies their SHA-256, and keeps them in `/opt/sinkmire`. It needs `curl`, `systemd` and root. Prefer to read it first? Clone the repo and run `sudo ./install.sh …` from there; it is the same script.
+**Coolify, or any Traefik in Docker** (protect the app served at `api.example.com`):
+
+```bash
+curl -fsSL https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download/install.sh \
+  | sudo bash -s -- --traefik --domain api.example.com
+```
+
+**With npm** (same installer, same options): `npx sinkmire install --app web=3000 --patch-nginx` or `npx sinkmire install --traefik --domain api.example.com`.
+
+Nothing to clone or build: the installer downloads the static binary for your CPU (x86-64 or ARM64) or the container image, the config template and the uninstaller from the [latest release](https://github.com/lewisjohnvillamor/sinkmire/releases/latest), verifies their SHA-256, and keeps its files in `/opt/sinkmire`. Prefer to read it first? Clone the repo and run `sudo ./install.sh …`; it is the same script. Add `--dry-run` to see what would change without changing anything.
 
 | Option | What it does |
 |---|---|
-| `--app name=port` | an app to protect; repeat for several, or run again later to add one |
+| `--app name=port` | an app to protect; repeat for several, or run again later to add one (with `--traefik`: just a name) |
 | `--patch-nginx` | point your nginx sites at Sinkmire, including sites that use a named `upstream` block (backup, `nginx -t`, automatic rollback) |
-| `--cloudflare` | the sites are behind Cloudflare's proxy: restore the real visitor IP (skipped if nginx already does) |
-| `--domain host` | the public hostname to use inside decoys (read from nginx when patching) |
-| `--allow-ip addr` | an IP or CIDR that skips every check: monitors, your office; repeatable |
+| `--traefik` | Coolify/Traefik: run Sinkmire as a container beside the app and add a fail-open route for it (alias `--coolify`) |
+| `--domain host` | the app's public hostname: required with `--traefik`; used inside decoys (read from nginx when patching) |
+| `--cloudflare` | the sites are behind Cloudflare's proxy: use the real visitor IP (skipped if nginx already restores it) |
+| `--allow-ip addr` | an IP or CIDR that skips every check: monitors, your office, the server itself; repeatable |
 | `--profile name` | `light`, `standard`, `heavy` or `max` (default: picked from the server's RAM and CPUs) |
-| `--mode shadow` | start with deception on instead of observe-only |
+| `--mode shadow` | deception on instead of observe-only |
+| `--upstream-timeout s` | how long to wait for the app (default 120 s); raise it for slow reports or exports |
+| `--upstream url` | `--traefik` only: the app address, if the detected one is wrong |
+| `--wazuh` | let this server's Wazuh agent read the event log ([docs/wazuh.md](docs/wazuh.md)) |
+| `--dry-run` | show what would change, change nothing |
+| `--status` | print the running install's counters |
 
-What the installer does:
+**Changing settings later:** run the installer again with just the options to change, e.g. `sudo /opt/sinkmire/install.sh --mode shadow` (or `npx sinkmire configure --mode shadow`). `--mode`, `--profile`, `--allow-ip` and `--upstream-timeout` are applied to the existing config and the service is restarted.
+
+What the installer does on an **nginx** server:
 - Installs `/usr/local/bin/sinkmire`, a locked-down systemd service and `/etc/sinkmire/config.toml` (fresh secrets, **observe mode**).
 - Writes `/etc/nginx/conf.d/sinkmire-upstreams.conf`. Each app gets an `upstream sinkmire_<name>` whose backup server is the app itself (fail-open).
-- With `--patch-nginx`: rewrites `proxy_pass http://127.0.0.1:3000;` to `proxy_pass http://sinkmire_web;` in your site files. It backs them up first, runs `nginx -t`, and rolls back automatically if the test fails. It also reads `server_name` so the decoys use your real domain.
+- With `--patch-nginx`: rewrites `proxy_pass http://127.0.0.1:3000;` (or `proxy_pass http://<upstream block for that port>;`) to `proxy_pass http://sinkmire_web;` and notes the original target at the end of the line (`# sinkmire-was: …`) so uninstalling restores it exactly. It backs the files up first, runs `nginx -t`, and rolls back automatically if the test fails.
 - Without `--patch-nginx`, it prints the one-line change for you to make yourself.
 
-Remove everything with `sudo /opt/sinkmire/uninstall.sh` (or `./uninstall.sh` in a clone). nginx goes back to pointing straight at the apps.
+What it does on a **Coolify/Traefik** server:
+- Finds the container whose Traefik router serves `--domain`, its port, its compression middleware, and a network name for it that survives redeploys. If the app has none (single-container Coolify apps), it stops and says which Network Alias to add in Coolify.
+- Starts the `sinkmire` container (image of the same release) on the app's network, with `/etc/sinkmire` and `/var/lib/sinkmire` from the host.
+- Writes `sinkmire-<app>.yaml` into Traefik's dynamic config folder: a route for the domain that goes through Sinkmire and **fails over to the app's own Coolify route** if Sinkmire's health check fails. The app's Coolify settings are not touched.
+- Requests the site through Traefik; if that fails, it deletes the route again so the site stays on its own route.
+
+Remove everything with `sudo /opt/sinkmire/uninstall.sh` (or `npx sinkmire uninstall`). nginx lines get their original targets back; on Traefik the route files are deleted first, so the app is back on its own route before the container goes.
 
 ### Rollout
 1. **Observe** (default) for a few days. Everything reaches your app. Watch `journalctl -u sinkmire -f` or `/var/lib/sinkmire/events.jsonl` for tripwire hits that come from your own tools.
@@ -192,9 +217,9 @@ Admin endpoints bind to `127.0.0.1:9099` only. Never expose them.
 
 ## Coolify, Traefik and other proxies in Docker
 
-Sinkmire also runs as a container between a Docker-based proxy and your app: **Traefik (Coolify's proxy) → Sinkmire → app**. Give the domain to the Sinkmire service, set `trusted_proxies` to the proxy's Docker network so visitors can be told apart, and point `upstream` at the app's service name. Sinkmire follows the app to its new address on every redeploy.
+Sinkmire also runs as a container between a Docker-based proxy and your app: **Traefik (Coolify's proxy) → Sinkmire → app**. `install.sh --traefik --domain <host>` sets this up in one command (see [Install](#install-one-command)). Sinkmire follows the app to its new address on every redeploy.
 
-Step by step, including Cloudflare and an optional fail-open route: **[docs/coolify.md](docs/coolify.md)**. Example files are in [`deploy/coolify/`](deploy/coolify/).
+What it does by hand, and other ways to wire it (Compose resource, Cloudflare, fail-open): **[docs/coolify.md](docs/coolify.md)**. Example files are in [`deploy/coolify/`](deploy/coolify/).
 
 Sending events to Wazuh (agent snippet and rules): **[docs/wazuh.md](docs/wazuh.md)**.
 
