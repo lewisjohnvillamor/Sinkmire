@@ -1,5 +1,6 @@
-# Sinkmire
+# <img src="docs/img/icon.svg" alt="" width="36" align="top"> Sinkmire
 
+[![Latest release](https://img.shields.io/github/v/release/lewisjohnvillamor/sinkmire?sort=semver)](https://github.com/lewisjohnvillamor/sinkmire/releases/latest)
 [![CI](https://github.com/lewisjohnvillamor/sinkmire/actions/workflows/ci.yml/badge.svg)](https://github.com/lewisjohnvillamor/sinkmire/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -16,6 +17,8 @@ One static binary under 1 MB, about 1 MB of RAM when idle. **Zero third-party li
 <p align="center"><img src="docs/img/architecture.svg" alt="Visitors reach your reverse proxy (optionally through Cloudflare), the proxy sends traffic to Sinkmire, Sinkmire passes normal requests to your app. If Sinkmire is down, the proxy uses a backup route straight to the app." width="100%"></p>
 
 <p align="center"><img src="docs/img/supports.svg" alt="Runs on Ubuntu and Debian, Droplets or any VPS, systemd or Docker, x86-64 and ARM64. Sits behind nginx, Apache, HAProxy, Caddy, Traefik and Coolify, with Cloudflare in front. Alerts through Discord, Slack, Telegram or any JSON webhook. Exports nginx deny lists and WAF IP lists." width="100%"></p>
+
+**Contents:** [Where it sits](#where-it-sits) · [Reverse proxies](#works-behind-any-reverse-proxy) · [Install](#install-on-a-droplet-ubuntudebian--nginx) · [What it does](#what-it-does) · [Toughness and profiles](#toughness-wasting-bots-time-not-yours) · [Resource limits](#resource-limits-what-an-attacker-cannot-make-you-spend) · [Cloudflare](#behind-cloudflare) · [Real canary keys](#real-canary-keys-optional) · [Operating it](#operating-it) · [Coolify / Docker](#coolify-traefik-and-other-proxies-in-docker) · [Limits](#limits-honest)
 
 ## Works behind any reverse proxy
 
@@ -41,6 +44,8 @@ sudo ./install.sh --app web=3000 --patch-nginx          # your app listens on 12
 sudo ./install.sh --app api=8080 --app admin=4000 --patch-nginx
 ```
 
+No Rust toolchain is needed: the installer downloads the prebuilt static binary for your CPU (x86-64 or ARM64) from the [latest release](https://github.com/lewisjohnvillamor/sinkmire/releases/latest) and verifies its SHA-256. Useful flags: `--profile light|standard|heavy|max` (default: picked from the server's RAM and CPUs), `--cloudflare` (sites behind Cloudflare's proxy), `--mode shadow`.
+
 What the installer does:
 - Installs `/usr/local/bin/sinkmire`, a locked-down systemd service and `/etc/sinkmire/config.toml` (fresh secrets, **observe mode**).
 - Writes `/etc/nginx/conf.d/sinkmire-upstreams.conf`. Each app gets an `upstream sinkmire_<name>` whose backup server is the app itself (fail-open).
@@ -57,7 +62,7 @@ Remove everything with `sudo ./uninstall.sh` (nginx goes back to pointing straig
 ### Requirement: real client IP
 nginx must send the visitor IP: `proxy_set_header X-Real-IP $remote_addr;`. The installer adds it when it's safe to. Without it, every visitor looks like 127.0.0.1. Sinkmire then **refuses to flag anyone** (it still serves decoys on bait paths) and counts the requests under `unidentified_client_ip` in `/stats`.
 
-Behind the Cloudflare proxy: set `behind_cloudflare = true` **only if** the Droplet firewall accepts only Cloudflare IPs. Otherwise anyone could spoof `CF-Connecting-IP`.
+Behind the Cloudflare proxy, install with `--cloudflare`: see [Behind Cloudflare](#behind-cloudflare).
 
 ## What it does
 
@@ -156,7 +161,7 @@ sinkmire check                                   # validate config, list tripwir
 sinkmire sign                                    # X-Sinkmire-Pass header (valid 5 min) for CI/your bots
 ```
 
-Alerts: set `[alerts]` to `discord`, `slack`, `telegram` or `generic` (raw JSON event). They are rate-limited per session and event type; canary reuse always alerts.
+Alerts: set `[alerts]` to `discord`, `slack`, `telegram` or `generic` (raw JSON event). They are sent with the system's `curl`, at most one per attacker IP and event type every 10 minutes (a reused canary key: every minute), and 20 a minute overall.
 
 Admin endpoints bind to `127.0.0.1:9099` only. Never expose them.
 
@@ -170,7 +175,7 @@ This path is newer than the nginx installer and has not yet been run on a live C
 
 ## Docker with nginx on the host
 
-`docker compose -f deploy/docker-compose.yml up -d` (host networking, same config file as the systemd install). The image is built from the `Dockerfile` in the repo root.
+`docker compose -f deploy/docker-compose.yml up -d` (host networking, same config file as the systemd install). The image is built from the `Dockerfile` in the repo root; each release also publishes it as `ghcr.io/lewisjohnvillamor/sinkmire`.
 
 ## No dependencies
 
@@ -184,9 +189,10 @@ Trade-offs you should know:
 
 ## Limits (honest)
 - A careful attacker who only uses legitimate paths never trips anything. This doesn't replace patching, auth or a WAF.
-- The fake Stripe/GitHub/internal keys are dead strings, and so is the AWS key unless you set a real canary (below). An agent that tests a dead key against the real service learns it is fake. You still got the alert the moment they took it.
-- Sessions are IP + User-Agent. Shared NAT (offices, mobile carriers) can lump people together, so `flagged_reads = "pass"` stays the default.
-- Plain HTTP upstreams on the same host only (the normal Droplet setup).
+- The fake Stripe/GitHub/internal keys are dead strings, and so is the AWS key unless you set a [real canary](#real-canary-keys-optional). An agent that tests a dead key against the real service learns it is fake. You still got the alert the moment they took it.
+- A flag follows the client IP for an hour (`ip_flag_secs`). People sharing that IP (offices, mobile carriers) have their writes swallowed too for that hour; lower it if your users are mostly on shared IPs.
+- Sinkmire talks plain HTTP to the app and does not do TLS itself, so it belongs behind a reverse proxy, never directly on the internet.
+- Linux only (x86-64 and ARM64).
 
 ## Build from source
 
