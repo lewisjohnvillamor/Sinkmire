@@ -56,8 +56,10 @@ if [[ $KIND == host ]]; then
     rm -f /etc/nginx/conf.d/sinkmire-upstreams.conf /etc/nginx/conf.d/sinkmire-cloudflare-realip.conf
     nginx -t && systemctl reload nginx
   fi
+  systemctl disable --now sinkmire-update.timer 2>/dev/null || true
   systemctl disable --now sinkmire 2>/dev/null || true
-  rm -f /etc/systemd/system/sinkmire.service /usr/local/bin/sinkmire /etc/logrotate.d/sinkmire
+  rm -f /etc/systemd/system/sinkmire-update.service /etc/systemd/system/sinkmire-update.timer
+  rm -f /etc/systemd/system/sinkmire.service /usr/local/bin/sinkmire /usr/local/bin/sinkmire.prev /etc/logrotate.d/sinkmire
   systemctl daemon-reload
 fi
 

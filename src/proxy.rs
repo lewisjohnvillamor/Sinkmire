@@ -16,9 +16,12 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 128 * 1024;
+/// A request head must arrive within this time in total, so a client that
+/// dribbles one byte every few seconds (slowloris) can't hold a thread for long.
+const HEAD_DEADLINE: Duration = Duration::from_secs(20);
 
 pub struct AppCtx {
     pub app: App,
@@ -35,13 +38,28 @@ pub struct AppCtx {
 fn connect(app: &AppCtx) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "can't resolve upstream address");
     for fresh in [false, true] {
-        let addrs = {
-            let mut c = app.addrs.lock().unwrap();
-            if fresh || c.1.is_empty() || now() >= c.0 + 5 {
-                *c = (now(), app.app.upstream.to_socket_addrs().map(|a| a.collect()).unwrap_or_default());
-            }
-            c.1.clone()
+        // An IP address never needs looking up again. A name is looked up at most
+        // every 5 s, and outside the lock, so a slow DNS answer delays only the
+        // request that asked for it, not every request in flight.
+        let literal = app.app.upstream.parse::<SocketAddr>().is_ok();
+        let (stale, cached) = {
+            let c = app.addrs.lock().unwrap();
+            (c.1.is_empty() || (!literal && (fresh || now() >= c.0 + 5)), c.1.clone())
         };
+        let addrs = if stale {
+            let found: Vec<SocketAddr> = app.app.upstream.to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
+            if !found.is_empty() {
+                *app.addrs.lock().unwrap() = (now(), found.clone());
+                found
+            } else {
+                cached
+            }
+        } else {
+            cached
+        };
+        if literal && fresh {
+            break; // nothing new to try
+        }
         for a in &addrs {
             match TcpStream::connect_timeout(a, Duration::from_secs(5)) {
                 Ok(s) => return Ok(s),
@@ -59,7 +77,49 @@ pub struct Mimic {
     /// the app's technology, guessed from its own responses
     pub stack: Option<Stack>,
     /// the app's own "not found" page (status, content type, body), replayed when an attack is absorbed
-    pub not_found: Option<(u16, String, Vec<u8>)>,
+    pub not_found: Option<NotFound>,
+}
+
+/// The app's own "not found" page, captured by asking for a path that can't exist.
+#[derive(Clone)]
+pub struct NotFound {
+    pub status: u16,
+    pub ctype: String,
+    pub body: Vec<u8>,
+    /// the made-up path that was asked for; many apps echo it ("Cannot GET /abc")
+    pub probe: String,
+}
+
+impl NotFound {
+    /// The page as the app would have answered `method path`: wherever it echoed
+    /// the probe path, put the real one (escaped), so the replay doesn't repeat a
+    /// tell-tale random path on every attack.
+    pub fn for_request(&self, method: &str, path: &str) -> Vec<u8> {
+        let json = self.ctype.contains("json");
+        let esc: String = path.chars().take(300).map(|c| match c {
+            '<' if !json => "&lt;".to_string(), '>' if !json => "&gt;".to_string(), '&' if !json => "&amp;".to_string(),
+            '"' if json => "\\\"".to_string(), '"' => "&quot;".to_string(), '\'' if !json => "&#39;".to_string(),
+            '\\' if json => "\\\\".to_string(),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => String::new(),
+            c => c.to_string(),
+        }).collect();
+        let swap = |hay: &[u8], from: &[u8], to: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(hay.len());
+            let mut i = 0;
+            while i < hay.len() {
+                if !from.is_empty() && hay[i..].starts_with(from) {
+                    out.extend_from_slice(to);
+                    i += from.len();
+                } else {
+                    out.push(hay[i]);
+                    i += 1;
+                }
+            }
+            out
+        };
+        let with_method = swap(&self.body, format!("GET {}", self.probe).as_bytes(), format!("{method} {esc}").as_bytes());
+        swap(&with_method, self.probe.as_bytes(), esc.as_bytes())
+    }
 }
 
 const MIMIC: &[&str] = &[
@@ -98,9 +158,17 @@ fn bytes(s: &str) -> Vec<u8> {
 
 /// Read up to the blank line. Returns (head bytes, bytes already read past it).
 fn read_head(s: &mut TcpStream) -> Option<(Vec<u8>, Vec<u8>)> {
+    read_head_by(s, None)
+}
+
+fn read_head_by(s: &mut TcpStream, deadline: Option<Instant>) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 8192];
     loop {
+        if let Some(d) = deadline {
+            let left = d.checked_duration_since(Instant::now())?;
+            let _ = s.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        }
         let from = buf.len().saturating_sub(3);
         let n = s.read(&mut chunk).ok().filter(|n| *n > 0)?;
         buf.extend_from_slice(&chunk[..n]);
@@ -120,6 +188,11 @@ fn parse_head(raw: &[u8]) -> Option<Head> {
     let mut first = lines.next()?.splitn(3, ' ');
     let line = [first.next()?.to_string(), first.next()?.to_string(), first.next().unwrap_or("").to_string()];
     if line[0].is_empty() || line[1].is_empty() {
+        return None;
+    }
+    // A request line is METHOD TARGET HTTP/1.x; a status line is HTTP/1.x CODE …
+    let is_status = line[0].starts_with("HTTP/");
+    if !is_status && (!matches!(line[2].as_str(), "HTTP/1.1" | "HTTP/1.0") || !line[0].bytes().all(|b| b.is_ascii_uppercase()) || line[1].contains(' ')) {
         return None;
     }
     let mut headers = Vec::new();
@@ -192,6 +265,83 @@ fn pump(from: &mut TcpStream, to: &mut TcpStream, mut limit: Option<u64>) -> u64
     }
 }
 
+/// Relay a chunked body byte for byte, following the chunk sizes so we know
+/// where it ends even if the app keeps its connection open afterwards. If the
+/// framing doesn't parse, fall back to relaying until the app closes.
+fn pump_chunked(from: &mut TcpStream, to: &mut TcpStream, mut buf: Vec<u8>) {
+    // make sure `buf` holds at least `n` bytes; false on EOF/error
+    fn fill(from: &mut TcpStream, buf: &mut Vec<u8>, n: usize) -> bool {
+        let mut chunk = [0u8; 16 * 1024];
+        while buf.len() < n {
+            match from.read(&mut chunk) {
+                Ok(0) | Err(_) => return false,
+                Ok(k) => buf.extend_from_slice(&chunk[..k]),
+            }
+        }
+        true
+    }
+    // index just past the next CRLF in `buf`, reading more as needed (lines are capped at 8 KB)
+    fn line(from: &mut TcpStream, buf: &mut Vec<u8>) -> Option<usize> {
+        loop {
+            if let Some(p) = buf.windows(2).position(|w| w == b"\r\n") {
+                return Some(p + 2);
+            }
+            if buf.len() > 8192 || !fill(from, buf, buf.len() + 1) {
+                return None;
+            }
+        }
+    }
+    loop {
+        let Some(end) = line(from, &mut buf) else {
+            let _ = to.write_all(&buf);
+            return;
+        };
+        let size_text = String::from_utf8_lossy(&buf[..end - 2]).to_string();
+        let size = u64::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16);
+        if to.write_all(&buf[..end]).is_err() {
+            return;
+        }
+        buf.drain(..end);
+        let Ok(size) = size else {
+            // not chunked after all: relay whatever comes until the app closes
+            let _ = to.write_all(&buf);
+            pump(from, to, None);
+            return;
+        };
+        if size == 0 {
+            // trailers, then the blank line that ends the message
+            loop {
+                let Some(end) = line(from, &mut buf) else {
+                    let _ = to.write_all(&buf);
+                    return;
+                };
+                let blank = end == 2;
+                if to.write_all(&buf[..end]).is_err() {
+                    return;
+                }
+                buf.drain(..end);
+                if blank {
+                    return;
+                }
+            }
+        }
+        // the chunk data and its CRLF, streamed as it arrives
+        let mut left = size + 2;
+        let take = (buf.len() as u64).min(left) as usize;
+        if to.write_all(&buf[..take]).is_err() {
+            return;
+        }
+        buf.drain(..take);
+        left -= take as u64;
+        if left > 0 {
+            let got = pump(from, to, Some(left));
+            if got < left {
+                return;
+            }
+        }
+    }
+}
+
 // ---------- who is this ----------
 /// The real client IP. Forwarding headers are only believed when the direct peer
 /// is a proxy we trust: localhost (nginx on the same box) or `trusted_proxies`.
@@ -249,15 +399,17 @@ fn probe(app: &AppCtx, path: &str) -> Option<(Head, Vec<u8>)> {
 /// Look at the real app and remember what its responses look like: its
 /// security headers and session cookie, what it is built with, and its own
 /// "not found" page.
-pub fn learn_mimic(st: &State, app: &AppCtx) {
-    let Some((h, body)) = probe(app, "/") else { return };
+/// Returns false if the app couldn't be reached (the caller retries sooner).
+pub fn learn_mimic(st: &State, app: &AppCtx) -> bool {
+    let Some((h, body)) = probe(app, "/") else { return false };
     let mut m = Mimic { stack: Some(Stack::detect(&h.headers, &String::from_utf8_lossy(&body[..body.len().min(64 * 1024)]))), ..Mimic::default() };
     // a path that can't exist, to capture the app's 404
-    if let Some((nf, nf_body)) = probe(app, &format!("/{}", Rng::jitter().word(14).to_lowercase())) {
+    let probe_path = format!("/{}", Rng::jitter().word(14).to_lowercase());
+    if let Some((nf, nf_body)) = probe(app, &probe_path) {
         let status: u16 = nf.line[1].parse().unwrap_or(0);
         if (400..500).contains(&status) && !nf.has("transfer-encoding") && nf_body.len() < 200 * 1024 {
             let ctype = if nf.has("content-type") { nf.get("content-type").to_string() } else { "text/html".into() };
-            m.not_found = Some((status, ctype, nf_body));
+            m.not_found = Some(NotFound { status, ctype, body: nf_body, probe: probe_path });
         }
     }
     for (k, v) in &h.headers {
@@ -274,6 +426,7 @@ pub fn learn_mimic(st: &State, app: &AppCtx) {
     }
     let _ = st;
     *app.mimic.write().unwrap() = m;
+    true
 }
 
 // ---------- the request path ----------
@@ -289,7 +442,8 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
-    let Some((raw, leftover)) = read_head(&mut client) else { return };
+    let Some((raw, leftover)) = read_head_by(&mut client, Some(Instant::now() + HEAD_DEADLINE)) else { return };
+    let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let Some(req) = parse_head(&raw) else { return simple(&mut client, 400, "Bad Request") };
     let mimic_stack = app.mimic.read().unwrap().stack;
     let stack = app.app.stack.or(st.cfg.stack).or(mimic_stack).unwrap_or(Stack::Generic);
@@ -459,6 +613,10 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             session: &session,
         };
         let mut out = decoys::render(decoy, &ctx);
+        if out.file && !matches!(method, "GET" | "HEAD") {
+            // what a web server answers for a write to a static file
+            out = Out::new(405, "text/html", "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n".into());
+        }
         if lure != "/_internal" {
             out.body = out.body.replace("/_internal", lure);
             out.location = out.location.map(|l| l.replace("/_internal", lure));
@@ -483,7 +641,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             out.delay_ms = Rng::jitter().range(lo, hi + 1);
         }
         let drip = st.cfg.drip_secs > 0 && out.status == 200 && method == "GET" && matches!(decoy, Decoy::Internal | Decoy::Sql);
-        return respond(st, app, &mut client, out, drip, &path);
+        return respond(st, app, &mut client, out, drip, &path, method == "HEAD");
     }
 
     // 3. attack signatures
@@ -506,14 +664,17 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
                 st.emit(mk("signature", "absorbed", format!("signature={sig}")), true);
                 drain(&mut client, &mut body, st.cfg.max_shadow_body);
                 let learned = app.mimic.read().unwrap().not_found.clone();
-                if let Some((status, ctype, page)) = learned {
-                    let mut msg = head_bytes(status, &ctype, page.len(), &app.mimic.read().unwrap().headers);
-                    msg.extend_from_slice(&page);
+                if let Some(nf) = learned {
+                    let page = nf.for_request(method, raw_path);
+                    let mut msg = head_bytes(nf.status, &nf.ctype, page.len(), &app.mimic.read().unwrap().headers);
+                    if method != "HEAD" {
+                        msg.extend_from_slice(&page);
+                    }
                     let _ = client.write_all(&msg);
                     return;
                 }
                 let json = req.get("accept").contains("json") || req.get("content-type").contains("json");
-                return respond(st, app, &mut client, decoys::signature_reply(json), false, &path);
+                return respond(st, app, &mut client, decoys::signature_reply(json), false, &path, method == "HEAD");
             }
             st.emit(mk("signature", if shadow { "flagged" } else { "logged" }, format!("signature={sig}")), newly);
         }
@@ -559,9 +720,12 @@ fn drain(client: &mut TcpStream, body: &mut Body, cap: usize) {
     if let Body::Stream(got, len) = body {
         let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = [0u8; 16 * 1024];
+        let chunked = len.is_none();
         let want = len.map(|l| l as usize).unwrap_or(usize::MAX).min(cap);
         let mut have = got.len();
-        while have < want {
+        // the last few bytes seen, to spot the end of a chunked body ("0\r\n\r\n")
+        let mut tail: Vec<u8> = got[got.len().saturating_sub(7)..].to_vec();
+        while have < want && !(chunked && chunked_done(&tail)) {
             match client.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
@@ -569,20 +733,28 @@ fn drain(client: &mut TcpStream, body: &mut Body, cap: usize) {
                     if got.len() < 4096 {
                         got.extend_from_slice(&buf[..n.min(4096)]);
                     }
+                    tail.extend_from_slice(&buf[..n]);
+                    let cut = tail.len().saturating_sub(7);
+                    tail.drain(..cut);
                 }
             }
         }
     }
 }
 
-/// Send a decoy. With `drip`, the body goes out a few bytes at a time while a
-/// tarpit slot is held — unless all slots are busy, in which case it goes out at once.
-fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: bool, path: &str) {
+/// True once the bytes seen end a chunked body without trailers ("…\r\n0\r\n\r\n",
+/// or a body that is only "0\r\n\r\n").
+fn chunked_done(tail: &[u8]) -> bool {
+    tail.ends_with(b"\r\n0\r\n\r\n") || tail == b"0\r\n\r\n"
+}
+
+/// Headers that go with a decoy: what a web server sends for a file, plus the
+/// app's own security headers and session cookie name.
+fn decoy_headers(st: &State, app: &AppCtx, out: &Out, path: &str) -> Vec<(String, String)> {
     let mimic = app.mimic.read().unwrap().clone();
     let mut extra: Vec<(String, String)> = Vec::new();
     if out.file && out.status == 200 {
-        // What a web server sends for a file on disk. The "modified" time is fixed per
-        // file and install (derived from the secret), and always in the past.
+        // The "modified" time is fixed per file and install (derived from the secret), and always in the past.
         let h = hmac(st.cfg.secret.as_bytes(), &[b"mtime", path.as_bytes()]);
         let mtime = 1_700_000_000 + u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64 % 80_000_000;
         extra.push(("Last-Modified".into(), http_date(mtime)));
@@ -599,6 +771,19 @@ fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: boo
     if let (Some(name), true) = (&mimic.cookie, out.ctype.starts_with("text/html")) {
         extra.push(("Set-Cookie".into(), format!("{name}={}; Path=/; HttpOnly; SameSite=Lax", Rng::jitter().word(40).to_lowercase())));
     }
+    extra
+}
+
+/// Send a decoy. With `drip`, the body goes out a few bytes at a time while a
+/// tarpit slot is held — unless all slots are busy, in which case it goes out at once.
+/// With `head_only` (a HEAD request) the headers go out, Content-Length included, and no body.
+fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: bool, path: &str, head_only: bool) {
+    let mut extra = decoy_headers(st, app, &out, path);
+    let body = out.body.as_bytes();
+    if head_only {
+        let _ = client.write_all(&head_bytes(out.status, out.ctype, body.len(), &extra));
+        return;
+    }
     let permit: Option<Permit> = if out.delay_ms > 0 || drip { st.tarpit.try_enter() } else { None };
     if permit.is_none() && (out.delay_ms > 0 || drip) {
         inc(&st.stats.tarpit_skipped);
@@ -607,7 +792,6 @@ fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: boo
         std::thread::sleep(Duration::from_millis(out.delay_ms));
         st.stats.tarpit_ms.fetch_add(out.delay_ms, Relaxed);
     }
-    let body = out.body.as_bytes();
     if permit.is_some() && drip && !body.is_empty() {
         // tell nginx to pass bytes through as they come instead of buffering the whole response
         extra.push(("X-Accel-Buffering".into(), "no".into()));
@@ -676,7 +860,7 @@ fn shadow_write(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, si
     } else {
         Out::new(200, "text/plain", "OK".into())
     };
-    respond(st, app, client, out, false, "");
+    respond(st, app, client, out, false, "", false);
 }
 
 /// Pass the request to the real app and relay the answer.
@@ -788,9 +972,10 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool) {
         if is_head || status == 204 || status == 304 {
             return;
         }
-        let chunked = h.has("transfer-encoding");
+        let chunked = h.get("transfer-encoding").to_ascii_lowercase().trim_end().ends_with("chunked");
         let len = h.get("content-length").parse::<u64>().ok();
         match (chunked, len) {
+            (true, _) => pump_chunked(up, client, rest),
             (false, Some(n)) => {
                 let take = (rest.len() as u64).min(n) as usize;
                 if client.write_all(&rest[..take]).is_ok() {
@@ -804,5 +989,43 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool) {
             }
         }
         return;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_lines() {
+        assert!(parse_head(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").is_some());
+        assert!(parse_head(b"POST /a?b=1 HTTP/1.0\r\n\r\n").is_some());
+        assert!(parse_head(b"HTTP/1.1 404 Not Found\r\nA: b\r\n\r\n").is_some()); // a response head
+        assert!(parse_head(b"GET /\r\n\r\n").is_none()); // no version
+        assert!(parse_head(b"GET / FOO/9\r\n\r\n").is_none());
+        assert!(parse_head(b"GET / HTTP/2.0\r\n\r\n").is_none());
+        assert!(parse_head(b"get / HTTP/1.1\r\n\r\n").is_none());
+        assert!(parse_head(b"GET / HTTP/1.1\r\n folded: x\r\n\r\n").is_none());
+        assert!(parse_head(b"GET / HTTP/1.1\r\nBad Name: x\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn chunked_end() {
+        assert!(chunked_done(b"0\r\n\r\n"));
+        assert!(chunked_done(b"o\r\n0\r\n\r\n"));
+        assert!(!chunked_done(b"10\r\n\r\n")); // "10\r\n" then an empty line is not the end
+        assert!(!chunked_done(b"5\r\nhello"));
+    }
+
+    #[test]
+    fn not_found_replay_hides_the_probe() {
+        let nf = NotFound { status: 404, ctype: "text/html".into(), body: b"<pre>Cannot GET /x7probe</pre> /x7probe".to_vec(), probe: "/x7probe".into() };
+        let page = String::from_utf8(nf.for_request("POST", "/a/<b>")).unwrap();
+        assert_eq!(page, "<pre>Cannot POST /a/&lt;b&gt;</pre> /a/&lt;b&gt;");
+        let js = NotFound { status: 404, ctype: "application/json".into(), body: br#"{"path":"/x7probe"}"#.to_vec(), probe: "/x7probe".into() };
+        assert_eq!(String::from_utf8(js.for_request("GET", "/q\"x")).unwrap(), r#"{"path":"/q\"x"}"#);
+        // a page that doesn't echo the path is unchanged
+        let plain = NotFound { status: 404, ctype: "text/html".into(), body: b"<h1>Not found</h1>".to_vec(), probe: "/x7probe".into() };
+        assert_eq!(plain.for_request("GET", "/etc/passwd"), b"<h1>Not found</h1>");
     }
 }

@@ -645,11 +645,22 @@ fn internal(c: &Ctx) -> Out {
             _ => not_found(),
         };
     }
-    let page: u64 = c.query.split('&').find_map(|kv| kv.strip_prefix("page=")).and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let page: u64 = match c.query.split('&').find_map(|kv| kv.strip_prefix("page=")) {
+        None => 1,
+        // like a real API: a page that isn't a sensible number is a client error
+        Some(v) => match v.parse::<u64>() {
+            Ok(p) if (1..=10_000_000).contains(&p) => p,
+            _ => return Out::new(400, "application/json", r#"{"error":"invalid_parameter","message":"page must be a positive integer"}"#.into()),
+        },
+    };
     let per = c.page_size;
     let pages = total.div_ceil(per);
-    let first = (page - 1).saturating_mul(per) + 1;
-    let data: Vec<J> = if page > pages { Vec::new() } else { (first..=(first + per - 1).min(total)).map(|id| record(c, resource, id)).collect() };
+    let data: Vec<J> = if page > pages {
+        Vec::new() // past the end (also covers absurd page numbers, so nothing below can overflow)
+    } else {
+        let first = (page - 1) * per + 1;
+        (first..=(first + per - 1).min(total)).map(|id| record(c, resource, id)).collect()
+    };
     let v = obj! {
         "data" => data, "page" => page, "per_page" => per, "total" => total, "total_pages" => pages,
         "next" => if page < pages { J::S(format!("/_internal/api/v1/{resource}?page={}", page + 1)) } else { J::Null },

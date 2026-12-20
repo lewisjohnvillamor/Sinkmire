@@ -39,8 +39,14 @@ Sinkmire installer
   --mode name         observe (default) | shadow
   --upstream-timeout  seconds to wait for the app (default 120)
   --site name         a name for decoys to use
+  --auto-update       install new patch releases (bug fixes) by itself, checked weekly;
+                      --auto-update=minor for feature releases too, --no-auto-update to stop
   --wazuh             let this server's Wazuh agent read the event log
   --dry-run           show what would change, change nothing
+
+Update: run the same command again with no options. The new version must
+accept your config before it replaces the old one, and if it does not come up
+healthy the previous version is put back.
 USAGE
   exit 1
 }
@@ -56,6 +62,7 @@ CONTAINER=sinkmire
 SINKMIRE_VERSION=""   # set by the release workflow; picks the matching container image
 TRAEFIK=0; WAZUH=0; DRY=0; STATUS=0; MODE_SET=0; PROFILE_SET=0
 UPSTREAM=""; UP_TIMEOUT=""; IMAGE=""
+AUTO_UPDATE=""; AUTO_RUN=0; FETCH_LATEST=0; EXPECT=""
 REL="${SINKMIRE_RELEASE_BASE:-https://github.com/lewisjohnvillamor/sinkmire/releases/latest/download}"
 ORIG_ARGS=("$@")
 APPS=()
@@ -207,6 +214,8 @@ pick_stable_alias() {
 if (return 0 2>/dev/null); then return 0; fi
 
 die() { c_err "$*"; exit 1; }
+state_set() { touch "$STATE"; grep -v "^$1=" "$STATE" > "$STATE.tmp" || true; echo "$1=$2" >> "$STATE.tmp"; mv "$STATE.tmp" "$STATE"; }
+state_get() { [[ -f $STATE ]] && sed -n "s/^$1=//p" "$STATE" | tail -1; }
 gen_secret() { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; }
 
 while [[ $# -gt 0 ]]; do
@@ -225,6 +234,11 @@ while [[ $# -gt 0 ]]; do
     --image) IMAGE="$2"; shift 2 ;;
     --wazuh) WAZUH=1; shift ;;
     --dry-run) DRY=1; shift ;;
+    --auto-update|--auto-update=patch) AUTO_UPDATE="patch"; shift ;;
+    --auto-update=minor) AUTO_UPDATE=minor; shift ;;
+    --no-auto-update) AUTO_UPDATE=off; shift ;;
+    --auto-update-run) AUTO_RUN=1; shift ;;
+    --expect-version) EXPECT="$2"; shift 2 ;;
     --status) STATUS=1; shift ;;
     -h|--help) usage ;;
     *) c_err "unknown option $1"; usage ;;
@@ -240,6 +254,36 @@ if [[ $STATUS -eq 1 ]]; then
     curl -s localhost:9099/stats || die "Sinkmire is not running here"
   fi
   echo; exit 0
+fi
+
+# A re-run (to update or change settings) follows the kind of the first
+# install: a container behind Traefik must never fall through to the host
+# install (systemd service, nginx edits).
+if [[ $TRAEFIK -eq 0 && $(state_get KIND) == traefik ]]; then
+  TRAEFIK=1
+  [[ -n $DOMAIN ]] || DOMAIN=$(state_get DOMAIN)
+  [[ -n $DOMAIN ]] || die "Sinkmire runs here as a container behind Traefik: re-run with --traefik --domain <your app's hostname>"
+fi
+[[ $AUTO_RUN -eq 0 || $(state_get KIND) == host ]] || die "automatic updates are only for host installs"
+
+# ---------- scheduled update check (--auto-update) ----------
+# Patch releases (0.8.1 -> 0.8.2) are bug fixes and are installed; feature
+# releases only with --auto-update=minor, otherwise they are logged for a person.
+if [[ $AUTO_RUN -eq 1 ]]; then
+  note() { echo "$*"; command -v logger >/dev/null && logger -t sinkmire-update "$*"; true; }
+  installed=$("$BIN" --version 2>/dev/null | awk '{print $2}')
+  latest=$(curl -fsSL --max-time 30 "$REL/install.sh" 2>/dev/null | sed -n 's/^SINKMIRE_VERSION="\([0-9][0-9.]*\)".*/\1/p' | head -1)
+  [[ -n $installed && -n $latest ]] || { note "update check failed (installed: ${installed:-?}, latest: ${latest:-?})"; exit 1; }
+  if [[ $(printf '%s\n%s\n' "$installed" "$latest" | sort -V | tail -1) == "$installed" ]]; then
+    note "Sinkmire $installed is up to date"; exit 0
+  fi
+  policy=$(state_get AUTO_UPDATE)
+  if [[ $policy != minor && ${installed%.*} != "${latest%.*}" ]]; then
+    note "Sinkmire $latest is available (installed: $installed). Feature releases are not installed automatically: re-run the installer to upgrade."
+    exit 0
+  fi
+  note "updating Sinkmire $installed -> $latest"
+  FETCH_LATEST=1; ORIG_ARGS=(--expect-version "$latest")
 fi
 
 [[ ${#APPS[@]} -gt 0 || -f $CFG || $TRAEFIK -eq 1 ]] || { c_err "give at least one --app name=port (or --traefik --domain host)"; usage; }
@@ -262,7 +306,7 @@ for a in ${ALLOW[@]+"${ALLOW[@]}"}; do [[ $a =~ ^[0-9A-Fa-f:./]+$ ]] || die "--a
 # Piped from curl there is no repository beside this script, so the config
 # template, service file and uninstaller come from the same release (checksum
 # verified) and are kept in /opt/sinkmire. Then the installer runs from there.
-if [[ ! -f "$DIR/deploy/config.example.toml" ]]; then
+if [[ ! -f "$DIR/deploy/config.example.toml" || $FETCH_LATEST -eq 1 ]]; then
   command -v curl >/dev/null || die "curl is needed to download Sinkmire"
   HOME_DIR=/opt/sinkmire; t=$(mktemp -d)
   if curl -fsSL --max-time 60 -o "$t/sinkmire-deploy.tar.gz" "$REL/sinkmire-deploy.tar.gz" \
@@ -319,8 +363,6 @@ next_port() {
   echo $p
 }
 
-state_set() { touch "$STATE"; grep -v "^$1=" "$STATE" > "$STATE.tmp" || true; echo "$1=$2" >> "$STATE.tmp"; mv "$STATE.tmp" "$STATE"; }
-state_get() { [[ -f $STATE ]] && sed -n "s/^$1=//p" "$STATE" | tail -1; }
 
 # --wazuh: the local Wazuh agent reads the event log (rules: deploy/wazuh/).
 wazuh_add() {
@@ -438,7 +480,7 @@ install_traefik() {
     --log-opt max-size=20m --log-opt max-file=3 \
     -v "$ETC:$ETC:ro" -v "$DATA:$DATA" "$img" run -c "$CFG" >/dev/null
   for n in $nets; do [[ $n == "$first" ]] || docker network connect "$n" "$CONTAINER"; done
-  state_set KIND traefik; state_set CONTAINER "$CONTAINER"; state_set DYN_DIR "$host_dyn"; state_set PROXY "$proxy"
+  state_set KIND traefik; state_set DOMAIN "$DOMAIN"; state_set CONTAINER "$CONTAINER"; state_set DYN_DIR "$host_dyn"; state_set PROXY "$proxy"
   state_set NETWORKS "$(echo $nets | tr ' ' ',')"; state_set IMAGE "$img"
   for _ in $(seq 1 20); do docker exec "$CONTAINER" sinkmire health >/dev/null 2>&1 && break; sleep 1; done
   docker exec "$CONTAINER" sinkmire health >/dev/null 2>&1 || { docker logs --tail 20 "$CONTAINER"; die "the Sinkmire container did not become healthy"; }
@@ -538,22 +580,38 @@ if [[ $DRY -eq 1 ]]; then
 fi
 
 # ---------- binary ----------
+# Staged: the new binary must accept the current config before it replaces the
+# running one; the old one is kept as sinkmire.prev for the rollback below.
 ARCH="$(uname -m)"
+NEW="$BIN.new"
 if [[ -x "$DIR/bin/sinkmire-$ARCH" ]]; then
-  install -m 0755 "$DIR/bin/sinkmire-$ARCH" "$BIN.new" && mv -f "$BIN.new" "$BIN"
+  install -m 0755 "$DIR/bin/sinkmire-$ARCH" "$NEW"
 elif t=$(mktemp -d) \
      && curl -fsSL --max-time 60 -o "$t/sinkmire-$ARCH" "$REL/sinkmire-$ARCH" 2>/dev/null \
      && curl -fsSL --max-time 30 -o "$t/SHA256SUMS" "$REL/SHA256SUMS" 2>/dev/null \
      && (cd "$t" && grep " sinkmire-$ARCH\$" SHA256SUMS | sha256sum -c --status); then
-  install -m 0755 "$t/sinkmire-$ARCH" "$BIN"; rm -rf "$t"
+  install -m 0755 "$t/sinkmire-$ARCH" "$NEW"; rm -rf "$t"
   c_ok "downloaded release binary (checksum verified)"
 elif command -v cargo >/dev/null; then
   c_warn "no prebuilt binary for $ARCH, building from source (takes a few minutes)…"
-  (cd "$DIR" && cargo build --release) && install -m 0755 "$DIR/target/release/sinkmire" "$BIN"
+  (cd "$DIR" && cargo build --release) && install -m 0755 "$DIR/target/release/sinkmire" "$NEW"
 else
   die "no prebuilt binary for $ARCH and cargo not installed (https://rustup.rs)"
 fi
-c_ok "binary installed: $($BIN --version)"
+# An automatic update installs only the exact version it decided on.
+if [[ -n $EXPECT && $("$NEW" --version 2>/dev/null | awk '{print $2}') != "$EXPECT" ]]; then
+  rm -f "$NEW"; die "the downloaded binary is not version $EXPECT; nothing was changed"
+fi
+if [[ -f $CFG ]] && ! "$NEW" check -c "$CFG" >/dev/null 2>&1; then
+  "$NEW" check -c "$CFG" || true
+  NV=$("$NEW" --version 2>/dev/null || echo "the new version"); rm -f "$NEW"
+  die "$NV does not accept your config ($CFG). Nothing was changed; the running version keeps going."
+fi
+OLD_VER=""
+if [[ -x $BIN ]]; then OLD_VER=$("$BIN" --version 2>/dev/null | awk '{print $2}'); cp -p "$BIN" "$BIN.prev"; fi
+mv -f "$NEW" "$BIN"
+NEW_VER=$("$BIN" --version | awk '{print $2}')
+c_ok "binary installed: sinkmire $NEW_VER${OLD_VER:+ (was $OLD_VER)}"
 
 # ---------- user + dirs ----------
 id sinkmire >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin sinkmire
@@ -576,6 +634,7 @@ for spec in ${APPS[@]+"${APPS[@]}"}; do
 done
 chown root:sinkmire "$CFG"; chmod 0640 "$CFG"
 $BIN check -c "$CFG" >/dev/null || { $BIN check -c "$CFG"; exit 1; }
+$BIN check -c "$CFG" | grep '^warning' >&2 || true
 state_set KIND host
 
 # ---------- log rotation ----------
@@ -588,8 +647,57 @@ install -m 0644 "$DIR/deploy/sinkmire.service" /etc/systemd/system/sinkmire.serv
 systemctl daemon-reload
 systemctl enable sinkmire >/dev/null 2>&1
 systemctl restart sinkmire
-sleep 1
-systemctl is-active --quiet sinkmire && c_ok "service running (journalctl -u sinkmire -f)" || { c_err "service failed:"; journalctl -u sinkmire -n 20 --no-pager; exit 1; }
+healthy=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  sleep 1
+  if systemctl is-active --quiet sinkmire && "$BIN" health -c "$CFG"; then healthy=1; break; fi
+done
+if [[ $healthy -eq 1 ]]; then
+  c_ok "service running and healthy (journalctl -u sinkmire -f)"
+elif [[ -n $OLD_VER && -x $BIN.prev && $OLD_VER != "$NEW_VER" ]]; then
+  c_err "sinkmire $NEW_VER did not come up healthy:"
+  journalctl -u sinkmire -n 15 --no-pager || true
+  mv -f "$BIN.prev" "$BIN"; systemctl restart sinkmire; sleep 2
+  if systemctl is-active --quiet sinkmire; then c_warn "rolled back: sinkmire $OLD_VER is running again"
+  else c_err "the rollback to $OLD_VER did not start either; nginx is sending traffic straight to the app"; fi
+  exit 1
+else
+  c_err "service failed:"; journalctl -u sinkmire -n 20 --no-pager || true; exit 1
+fi
+
+# ---------- automatic updates (opt-in) ----------
+if [[ $AUTO_UPDATE == off ]]; then
+  systemctl disable --now sinkmire-update.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/sinkmire-update.service /etc/systemd/system/sinkmire-update.timer
+  systemctl daemon-reload; state_set AUTO_UPDATE off
+  c_ok "automatic updates turned off"
+elif [[ -n $AUTO_UPDATE ]]; then
+  cat > /etc/systemd/system/sinkmire-update.service <<UNIT
+[Unit]
+Description=Sinkmire update check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $DIR/install.sh --auto-update-run
+UNIT
+  cat > /etc/systemd/system/sinkmire-update.timer <<'UNIT'
+[Unit]
+Description=Weekly Sinkmire update check
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload; systemctl enable --now sinkmire-update.timer >/dev/null 2>&1 || true
+  state_set AUTO_UPDATE "$AUTO_UPDATE"
+  c_ok "automatic updates on ($([[ $AUTO_UPDATE == minor ]] && echo 'patch and feature releases' || echo 'patch releases only')), checked weekly: journalctl -t sinkmire-update"
+fi
 [[ $WAZUH -eq 1 ]] && wazuh_add
 
 # ---------- nginx ----------

@@ -1,6 +1,6 @@
 [package]
 name = "sinkmire"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 authors = ["Lewis John Villamor"]
 description = "Deception reverse proxy: decoys, canary keys and shadow writes that waste AI attack agents' time. Zero dependencies."

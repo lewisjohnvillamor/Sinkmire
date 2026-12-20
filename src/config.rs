@@ -96,6 +96,9 @@ pub struct Config {
     pub maze_delay_ms: [u64; 2],
     pub max_conns: usize,
     pub apps: Vec<App>,
+    /// Settings this version doesn't know. Not an error, so a config written for
+    /// a newer Sinkmire still loads after a rollback; `sinkmire check` lists them.
+    pub warnings: Vec<String>,
 }
 
 /// (maze_page_size, drip_secs, max_tarpit) — how hard to lean on attackers.
@@ -267,9 +270,10 @@ impl Config {
             maze_delay_ms: [800, 2500],
             max_conns: 0,
             apps: vec![],
+            warnings: vec![],
         };
         #[derive(PartialEq)]
-        enum Sec { Root, Alerts, App }
+        enum Sec { Root, Alerts, App, Unknown }
         let mut sec = Sec::Root;
         // (name, listen, upstream, public_host, disabled)
         let mut apps: Vec<(String, String, String, String, Vec<String>)> = vec![];
@@ -289,11 +293,18 @@ impl Config {
             match line {
                 "[alerts]" => { sec = Sec::Alerts; continue }
                 "[[app]]" => { sec = Sec::App; apps.push(Default::default()); extras.push((None, String::new(), 0)); continue }
-                l if l.starts_with('[') => return Err(at(format!("unknown section {l}"))),
+                l if l.starts_with('[') => {
+                    c.warnings.push(at(format!("unknown section {l} ignored (a typo, or written for a newer Sinkmire?)")));
+                    sec = Sec::Unknown;
+                    continue;
+                }
                 _ => {}
             }
             let (key, val) = line.split_once('=').ok_or_else(|| at("expected key = value".into()))?;
             let key = key.trim();
+            if sec == Sec::Unknown {
+                continue;
+            }
             let v = parse_val(val).map_err(|e| at(format!("{key}: {e}")))?;
             let r: Result<(), String> = (|| {
                 match sec {
@@ -354,6 +365,7 @@ impl Config {
                         "server_label" => c.alerts.server_label = v.s()?,
                         _ => return Err("unknown [alerts] setting".into()),
                     },
+                    Sec::Unknown => {}
                     Sec::App => {
                         let a = apps.last_mut().unwrap();
                         match key {
@@ -371,7 +383,10 @@ impl Config {
                 }
                 Ok(())
             })();
-            r.map_err(|e| at(format!("{key}: {e}")))?;
+            match r {
+                Err(e) if e.starts_with("unknown ") => c.warnings.push(at(format!("{key}: {e} ignored (a typo, or written for a newer Sinkmire?)"))),
+                other => other.map_err(|e| at(format!("{key}: {e}")))?,
+            }
         }
 
         if c.secret.len() < 32 {
@@ -471,7 +486,13 @@ mod tests {
     }
     #[test]
     fn rejects() {
-        assert!(Config::parse(&format!("{BASE}typo_key = 1\n")).unwrap_err().contains("unknown setting"));
+        // unknown settings and sections load with a warning, so rolling back to an older binary still works
+        let app = "[[app]]\nname = \"w\"\nlisten = \"127.0.0.1:1\"\nupstream = \"http://127.0.0.1:2\"\nfuture_app_key = 3\n";
+        let w = Config::parse(&format!("{BASE}typo_key = 1\n[future]\nx = 1\n[alerts]\nnew_alert_key = true\n{app}")).unwrap();
+        assert_eq!(w.warnings.len(), 4, "{:?}", w.warnings);
+        assert!(w.warnings[0].contains("typo_key"));
+        // a known setting with a bad value is still an error
+        assert!(Config::parse(&format!("{BASE}mode = \"loud\"\n{app}")).is_err());
         assert!(Config::parse(BASE).unwrap_err().contains("no [[app]]"));
         assert!(Config::parse("secret = \"short\"\n").unwrap_err().contains("32 characters"));
     }
