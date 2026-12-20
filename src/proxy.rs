@@ -346,6 +346,15 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         }
     }
     scan.push_str(&body_text);
+    // the real (provider-issued) canary key, if one is configured, coming back to us
+    if !st.cfg.canary_aws_key_id.is_empty() && scan.contains(st.cfg.canary_aws_key_id.as_str()) {
+        inc(&st.stats.canary_reuse);
+        if identified {
+            st.record_hit(&sid, &ip, "canary_reuse real_aws_canary".into(), true);
+        }
+        let detail = "the real AWS canary key was sent back to this server (it is shared by every client that took bait; see earlier `+real_aws_canary` events for who fetched it)".to_string();
+        st.emit(mk("canary_reuse", if shadow { "flagged" } else { "logged" }, detail), true);
+    }
     if let Some(reuse) = canary::find(st.cfg.secret.as_bytes(), &scan, &st.cfg.token_prefix) {
         inc(&st.stats.canary_reuse);
         let origin_ip = st.canary_origin_ip(&reuse.sid4).unwrap_or_else(|| "unknown/expired".into());
@@ -367,7 +376,12 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         let seed = hmac(st.cfg.secret.as_bytes(), &[b"seed", sid.as_bytes()]);
         let sid_bytes = unhex(&sid).unwrap_or_else(|| vec![0; 8]);
         let sid4 = [sid_bytes[0], sid_bytes[1], sid_bytes[2], sid_bytes[3]];
-        let keys = canary::mint_all(st.cfg.secret.as_bytes(), sid4, &st.cfg.token_prefix);
+        let mut keys = canary::mint_all(st.cfg.secret.as_bytes(), sid4, &st.cfg.token_prefix);
+        let real_canary = !st.cfg.canary_aws_key_id.is_empty();
+        if real_canary {
+            keys.aws_key_id = st.cfg.canary_aws_key_id.clone();
+            keys.aws_secret = st.cfg.canary_aws_secret.clone();
+        }
         // Decoys are written against the canonical "/_internal" area; map this install's
         // random lure prefix onto it, then rewrite links back on the way out.
         let lure = st.cfg.lure_prefix.as_str();
@@ -403,7 +417,8 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             }
             st.with_session(&sid, |s| s.canaries_served += 1);
         }
-        let mut detail = format!("decoy={} status={}{}", decoy.name(), out.status, if out.canaries { " +canaries" } else { "" });
+        let mut detail = format!("decoy={} status={}{}{}", decoy.name(), out.status, if out.canaries { " +canaries" } else { "" },
+            if out.canaries && real_canary { " +real_aws_canary" } else { "" });
         if is_write && !body_text.is_empty() {
             detail.push_str(&format!(" body={}", body_text.chars().take(300).collect::<String>()));
         }
