@@ -1,0 +1,12 @@
+<!-- Append to /var/ossec/etc/ossec.conf on each agent that runs Sinkmire, then:
+       /var/ossec/bin/wazuh-logcollector -t && systemctl restart wazuh-agent
+     The label marks the events for deploy/wazuh/sinkmire_rules.xml.
+     In Docker, mount the container's /var/lib/sinkmire from the host so the
+     agent on the host can read the file (see docs/coolify.md, section 4b). -->
+<ossec_config>
+  <localfile>
+    <log_format>json</log_format>
+    <location>/var/lib/sinkmire/events.jsonl</location>
+    <label key="integration">sinkmire</label>
+  </localfile>
+</ossec_config>

@@ -2,6 +2,13 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- **Installer:** `--patch-nginx` also patches sites that reach the app through a named `upstream` block (`proxy_pass http://app_backend;` where the block lists only `127.0.0.1:<port>`), and finds `X-Real-IP` set in an `include`d file instead of warning or adding a second one. Tests in `tests/install-nginx.sh`, run by CI.
+- **Coolify:** `docs/coolify.md` section 4b and `deploy/coolify/traefik-existing-app.yaml` put Sinkmire in front of an app that already runs in Coolify without changing its settings, falling back to Coolify's own route; covers network aliases for single-container apps.
+- **Wazuh:** agent snippet, rules and guide (`deploy/wazuh/`, `docs/wazuh.md`).
+- `.gitattributes` keeps LF line endings, so a Windows clone copied to a server still runs.
+
 ## 0.6.0 — 2026-12-20
 
 - **Real canary keys:** `canary_aws_key_id` / `canary_aws_secret` serve a provider-issued canary AWS key pair in decoys, so you are alerted when a stolen key is tried against AWS itself.
