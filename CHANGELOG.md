@@ -2,6 +2,11 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+- `--traefik` re-run on an existing install could remove a working route: right after the container was recreated, Traefik's health check still sent the installer's test request to the fallback. The check now retries for about 30 seconds before rolling back.
+
 ## 0.8.0 — 2026-12-21
 
 ### Added

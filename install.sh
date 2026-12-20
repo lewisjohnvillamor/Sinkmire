@@ -491,12 +491,18 @@ install_traefik() {
   c_ok "route file written: $file"
 
   # check through Traefik; undo the route if the site breaks
-  local before after code
+  # Traefik health-checks the container every 5 s: right after the container is
+  # (re)created it may still send traffic to the fallback for a few seconds,
+  # so retry for about 30 s before deciding the route does not work.
+  local before after code ok=0
   before=$(docker exec "$CONTAINER" curl -s localhost:9099/stats | sed -n 's/.*"requests": *\([0-9]*\).*/\1/p')
-  sleep 4
-  code=$(curl -sk -o /dev/null -m 20 -w '%{http_code}' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" || true)
-  after=$(docker exec "$CONTAINER" curl -s localhost:9099/stats | sed -n 's/.*"requests": *\([0-9]*\).*/\1/p')
-  if [[ $code =~ ^(000|502|503|504)$ ]] || (( ${after:-0} <= ${before:-0} )); then
+  for _ in 1 2 3 4 5 6 7 8; do
+    sleep 4
+    code=$(curl -sk -o /dev/null -m 20 -w '%{http_code}' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" || true)
+    after=$(docker exec "$CONTAINER" curl -s localhost:9099/stats | sed -n 's/.*"requests": *\([0-9]*\).*/\1/p')
+    if [[ ! $code =~ ^(000|502|503|504)$ ]] && (( ${after:-0} > ${before:-0} )); then ok=1; break; fi
+  done
+  if [[ $ok -eq 0 ]]; then
     rm -f "$file"
     die "check through Traefik failed (HTTP $code, Sinkmire requests ${before:-?} -> ${after:-?}); route file removed, the site is back on its own route"
   fi
