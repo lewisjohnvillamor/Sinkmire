@@ -122,6 +122,29 @@ visitor ─► Cloudflare (TLS, DDoS, WAF, cache) ─► Droplet nginx ─► Si
 - Don't add Cloudflare WAF rules that block the bait paths, or the traps never get touched. Do feed `curl localhost:9099/intel?format=json` into a Cloudflare IP list to block repeat offenders at the edge.
 - Apps hosted entirely on Cloudflare (Workers/Pages) never pass through the Droplet, so Sinkmire doesn't cover them.
 
+## Real canary keys (optional)
+
+Sinkmire's own fake keys only tell you something when they come back to *your* server. To also hear when a stolen key is tried against **AWS itself**, paste a real canary key pair into the config:
+
+```toml
+canary_aws_key_id = "AKIA…"
+canary_aws_secret = "…"
+```
+
+Sinkmire then serves that pair in every decoy (`.env`, `.aws/credentials`, config files, the fake MCP server…) in place of its made-up AWS key. The pair is a real AWS credential with no permissions; its provider watches for any use and alerts you.
+
+Where to get one, free:
+
+| Source | Notes |
+|---|---|
+| [canarytokens.org](https://canarytokens.org) → "AWS keys" | No account. Alerts by email or webhook, typically a few minutes after use. Its key format is publicly recognisable, so careful attackers can skip it. |
+| Tracebit Community Edition | Free tier with a limited number of canary credentials. |
+| Your own AWS account | A user with no permissions plus an alert on any use of its key. Most control, most setup. |
+
+**Only ever put a canary here.** This key is handed to attackers on purpose; a key with any real access would be a breach.
+
+The pair is the same for everyone who takes bait, so the provider's alert says *that* it was used, not by whom. Sinkmire's event log marks each client that fetched it (`+real_aws_canary`), which narrows it down. The Stripe, GitHub and internal keys stay unique per client.
+
 ## Operating it
 
 ```bash
@@ -161,8 +184,7 @@ Trade-offs you should know:
 
 ## Limits (honest)
 - A careful attacker who only uses legitimate paths never trips anything. This doesn't replace patching, auth or a WAF.
-- Agents that check keys against the real service (e.g. `aws sts get-caller-identity`) will learn the AWS key is fake. You still got the alert the moment they took it: the bait is the alarm.
-- The fake AWS/Stripe/GitHub keys are dead strings. If someone tries them against AWS itself, you won't see it here; for that, use real Thinkst Canarytokens.
+- The fake Stripe/GitHub/internal keys are dead strings, and so is the AWS key unless you set a real canary (below). An agent that tests a dead key against the real service learns it is fake. You still got the alert the moment they took it.
 - Sessions are IP + User-Agent. Shared NAT (offices, mobile carriers) can lump people together, so `flagged_reads = "pass"` stays the default.
 - Plain HTTP upstreams on the same host only (the normal Droplet setup).
 

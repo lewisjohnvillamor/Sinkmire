@@ -62,6 +62,16 @@ mimic_headers = true         # copy the real app's security headers + session co
 lure_prefix = "/_internal"
 token_prefix = "sk-int-"
 
+# OPTIONAL: a REAL canary AWS key pair, served in decoys instead of the made-up AWS key.
+# When a thief tries it against AWS itself, the canary provider alerts you — something
+# Sinkmire can't see on its own. Get one free at canarytokens.org ("AWS keys"), from
+# Tracebit Community Edition, or make a no-permission user in your own AWS account.
+#   !! This key is handed to attackers. NEVER put a key with any real access here. !!
+# The same pair goes to everyone who takes bait; Sinkmire's log (`+real_aws_canary`)
+# shows who fetched it. The other fake keys stay unique per client.
+# canary_aws_key_id = "AKIAIOSFODNN7EXAMPLE"
+# canary_aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
 # Built-in tripwires to turn OFF because your real app serves that path:
 # disable_tripwires = ["/config.json", "/actuator"]
 disable_tripwires = []

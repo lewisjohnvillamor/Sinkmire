@@ -60,6 +60,9 @@ fn main() {
             say!("config OK — mode={}, profile={} (page {} records, drip {}s, {} tarpit slots), {} app(s), alerts={}",
                 if c.mode == config::Mode::Shadow { "shadow" } else { "observe" }, c.profile, c.maze_page_size, c.drip_secs, c.max_tarpit,
                 c.apps.len(), if alerts_on { c.alerts.kind.as_str() } else { "off" });
+            if !c.canary_aws_key_id.is_empty() {
+                say!("real AWS canary key configured ({}…): it is handed to attackers, so it must be a canary with NO permissions", &c.canary_aws_key_id[..8]);
+            }
             if alerts_on && !alerts::curl_available() {
                 say!("warning: alerts are configured but `curl` was not found — install curl or alerts won't be sent");
             }

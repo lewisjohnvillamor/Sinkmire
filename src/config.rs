@@ -57,6 +57,11 @@ pub struct Config {
     /// Reverse proxies (besides localhost) whose client-IP headers are believed,
     /// e.g. the Docker network Traefik connects from.
     pub trusted_proxies: Vec<(IpAddr, u8)>,
+    /// Optional REAL canary AWS key pair (from canarytokens.org, Tracebit, or a no-permission
+    /// user in your own AWS account). Served in decoys in place of the made-up AWS key, so
+    /// the provider alerts you when a thief tries it against AWS itself.
+    pub canary_aws_key_id: String,
+    pub canary_aws_secret: String,
     /// If set, this exact path answers "ok" on the app port, for a proxy's health check.
     pub health_path: String,
     pub disable_tripwires: Vec<String>,
@@ -226,6 +231,8 @@ impl Config {
             allow_nets: vec![],
             trusted_proxies: vec![],
             health_path: String::new(),
+            canary_aws_key_id: String::new(),
+            canary_aws_secret: String::new(),
             disable_tripwires: vec![],
             extra_tripwires: vec![],
             alerts: Alerts { kind: "none".into(), url: String::new(), telegram_chat_id: String::new(), min_interval_secs: 600, max_per_min: 20, server_label: String::new() },
@@ -284,6 +291,8 @@ impl Config {
                         "allow_ips" => c.allow_nets = v.strs()?.iter().map(|s| parse_cidr(s)).collect::<Result<_, _>>()?,
                         "trusted_proxies" => c.trusted_proxies = v.strs()?.iter().map(|s| parse_cidr(s)).collect::<Result<_, _>>()?,
                         "health_path" => c.health_path = v.s()?,
+                        "canary_aws_key_id" => c.canary_aws_key_id = v.s()?,
+                        "canary_aws_secret" => c.canary_aws_secret = v.s()?,
                         "disable_tripwires" => c.disable_tripwires = v.strs()?,
                         "extra_tripwires" => {
                             for item in v.strs()? {
@@ -360,6 +369,19 @@ impl Config {
         if !c.health_path.is_empty() && (!c.health_path.starts_with('/') || c.health_path.len() < 12 || !c.health_path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b))) {
             return Err("health_path must start with / and be at least 12 characters of letters, digits, - _ . (make it hard to guess)".into());
         }
+        if c.canary_aws_key_id.is_empty() != c.canary_aws_secret.is_empty() {
+            return Err("set both canary_aws_key_id and canary_aws_secret, or neither".into());
+        }
+        if !c.canary_aws_key_id.is_empty() {
+            let id = &c.canary_aws_key_id;
+            if !(id.len() >= 16 && id.len() <= 32 && (id.starts_with("AKIA") || id.starts_with("ASIA")) && id.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())) {
+                return Err("canary_aws_key_id doesn't look like an AWS access key id (AKIA…)".into());
+            }
+            let sec = &c.canary_aws_secret;
+            if sec.len() < 30 || sec.len() > 64 || !sec.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=') {
+                return Err("canary_aws_secret doesn't look like an AWS secret access key".into());
+            }
+        }
         if apps.is_empty() {
             return Err("no [[app]] entries configured".into());
         }
@@ -411,6 +433,11 @@ mod tests {
         assert_eq!(d.apps[0].upstream, "my-app:3000");
         assert!(d.is_proxy(&"172.18.0.5".parse().unwrap()) && d.is_proxy(&"127.0.0.1".parse().unwrap()) && !d.is_proxy(&"8.8.8.8".parse().unwrap()));
         assert!(Config::parse(&format!("{BASE}health_path = \"/hc\"\n")).unwrap_err().contains("health_path"));
+        let app = "[[app]]\nname = \"web\"\nlisten = \"127.0.0.1:8101\"\nupstream = \"http://127.0.0.1:3000\"\n";
+        let k = Config::parse(&format!("{BASE}canary_aws_key_id = \"AKIAIOSFODNN7EXAMPLE\"\ncanary_aws_secret = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"\n{app}")).unwrap();
+        assert_eq!(k.canary_aws_key_id, "AKIAIOSFODNN7EXAMPLE");
+        assert!(Config::parse(&format!("{BASE}canary_aws_key_id = \"AKIAIOSFODNN7EXAMPLE\"\n{app}")).unwrap_err().contains("both"));
+        assert!(Config::parse(&format!("{BASE}canary_aws_key_id = \"not-a-key\"\ncanary_aws_secret = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"\n{app}")).unwrap_err().contains("AKIA"));
     }
     #[test]
     fn rejects() {
