@@ -11,9 +11,11 @@ use crate::config::{App, Mode};
 use crate::decoys::{self, Ctx, Out};
 use crate::detect::{self, Decoy, Stack, Tripwires};
 use crate::state::{inc, ip_key, Event, Permit, ShadowWrite, State};
-use crate::util::{ct_eq, hex, hmac, http_date, now, ts, Rng};
+use crate::style::{self, Style};
+use crate::util::{ct_eq, hex, hmac, now, ts, Rng};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -30,6 +32,36 @@ pub struct AppCtx {
     pub mimic: RwLock<Mimic>,
     /// Where the app was last found: (looked up at, addresses)
     pub addrs: Mutex<(u64, Vec<SocketAddr>)>,
+    /// How long the app takes to answer (microseconds, moving average); decoys take as long.
+    pub lat_us: AtomicU64,
+    /// What the app answered for writes, by route (`POST /api/orders/:id`), so a
+    /// swallowed write gets the same kind of answer the app gives.
+    pub routes: Mutex<std::collections::HashMap<String, Learned>>,
+}
+
+/// One answer of the app to a write.
+#[derive(Clone)]
+pub struct Learned {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    /// the body, when it was small and arrived whole
+    pub body: Option<Vec<u8>>,
+    pub lat_us: u64,
+}
+
+const MAX_ROUTES: usize = 256;
+
+/// `METHOD /path` with ids (numbers, UUIDs, long hex or tokens) replaced by `:id`.
+pub fn route_key(method: &str, raw_path: &str) -> String {
+    let path = raw_path.split('?').next().unwrap_or("");
+    let segs: Vec<String> = path.split('/').take(12).map(|s| {
+        let digits = s.bytes().filter(|c| c.is_ascii_digit()).count();
+        let idlike = (!s.is_empty() && digits == s.len())
+            || (s.len() >= 16 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
+            || (s.len() >= 20 && digits >= 3);
+        if idlike { ":id".to_string() } else { s.chars().take(64).collect() }
+    }).collect();
+    format!("{method} {}", segs.join("/"))
 }
 
 /// Connect to the real app. Its name is looked up at most every 5 seconds; if the
@@ -72,7 +104,10 @@ fn connect(app: &AppCtx) -> std::io::Result<TcpStream> {
 
 #[derive(Default, Clone)]
 pub struct Mimic {
-    pub headers: Vec<(String, String)>,
+    /// how the app's pages look (headers in order, ETag format, charset)
+    pub page: Style,
+    /// how the app serves a static file, if one was found
+    pub file: Option<Style>,
     pub cookie: Option<String>,
     /// the app's technology, guessed from its own responses
     pub stack: Option<Stack>,
@@ -86,6 +121,7 @@ pub struct NotFound {
     pub status: u16,
     pub ctype: String,
     pub body: Vec<u8>,
+    pub style: Style,
     /// the made-up path that was asked for; many apps echo it ("Cannot GET /abc")
     pub probe: String,
 }
@@ -122,11 +158,6 @@ impl NotFound {
     }
 }
 
-const MIMIC: &[&str] = &[
-    "x-powered-by", "strict-transport-security", "content-security-policy", "x-frame-options",
-    "x-content-type-options", "referrer-policy", "permissions-policy", "x-xss-protection",
-    "cross-origin-opener-policy", "cross-origin-resource-policy", "cross-origin-embedder-policy",
-];
 
 // ---------- HTTP message heads ----------
 pub struct Head {
@@ -212,16 +243,33 @@ fn parse_head(raw: &[u8]) -> Option<Head> {
 
 fn reason(status: u16) -> &'static str {
     match status {
-        200 => "OK", 201 => "Created", 202 => "Accepted", 302 => "Found", 303 => "See Other", 400 => "Bad Request",
-        403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 502 => "Bad Gateway", 503 => "Service Unavailable",
+        200 => "OK", 201 => "Created", 202 => "Accepted", 206 => "Partial Content", 302 => "Found", 303 => "See Other",
+        304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 416 => "Range Not Satisfiable", 502 => "Bad Gateway", 503 => "Service Unavailable",
         _ => "OK",
     }
 }
 
+/// A response head. Content-Type, Content-Length and Connection go where `extra`
+/// places them (the app's own order), or first if it doesn't.
 fn head_bytes(status: u16, ctype: &str, len: usize, extra: &[(String, String)]) -> Vec<u8> {
-    let mut h = format!("HTTP/1.1 {status} {}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nConnection: close\r\n", reason(status));
+    let has = |n: &str| extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+    let mut h = format!("HTTP/1.1 {status} {}\r\n", reason(status));
+    if !has("content-type") {
+        h.push_str(&format!("Content-Type: {ctype}\r\n"));
+    }
+    if !has("content-length") {
+        h.push_str(&format!("Content-Length: {len}\r\n"));
+    }
     for (k, v) in extra {
-        h.push_str(&format!("{k}: {v}\r\n"));
+        if k.eq_ignore_ascii_case("content-length") {
+            h.push_str(&format!("{k}: {len}\r\n"));
+        } else {
+            h.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    if !has("connection") {
+        h.push_str("Connection: close\r\n");
     }
     h.push_str("\r\n");
     bytes(&h)
@@ -409,14 +457,24 @@ pub fn learn_mimic(st: &State, app: &AppCtx) -> bool {
         let status: u16 = nf.line[1].parse().unwrap_or(0);
         if (400..500).contains(&status) && !nf.has("transfer-encoding") && nf_body.len() < 200 * 1024 {
             let ctype = if nf.has("content-type") { nf.get("content-type").to_string() } else { "text/html".into() };
-            m.not_found = Some(NotFound { status, ctype, body: nf_body, probe: probe_path });
+            let style = Style::learn(&nf.headers, nf_body.len());
+            m.not_found = Some(NotFound { status, ctype, body: nf_body, style, probe: probe_path });
+        }
+    }
+    m.page = Style::learn(&h.headers, body.len());
+    // a static file the page links to (or a usual one), to copy how files are served
+    let text = String::from_utf8_lossy(&body[..body.len().min(64 * 1024)]).into_owned();
+    for path in static_candidates(&text) {
+        if let Some((fh, fb)) = probe(app, &path) {
+            let ok = fh.line[1] == "200" && !fh.get("content-type").starts_with("text/html") && !fh.has("transfer-encoding");
+            if ok {
+                m.file = Some(Style::learn(&fh.headers, fb.len()));
+                break;
+            }
         }
     }
     for (k, v) in &h.headers {
         let kl = k.to_ascii_lowercase();
-        if MIMIC.contains(&kl.as_str()) && v.len() < 2048 {
-            m.headers.push((k.clone(), v.clone()));
-        }
         if kl == "set-cookie" && m.cookie.is_none() {
             let name = v.split('=').next().unwrap_or("").trim();
             if !name.is_empty() && name.len() < 64 && name.bytes().all(|c| c.is_ascii_graphic() && c != b';') {
@@ -427,6 +485,103 @@ pub fn learn_mimic(st: &State, app: &AppCtx) -> bool {
     let _ = st;
     *app.mimic.write().unwrap() = m;
     true
+}
+
+/// Same-site static files a page links to (stylesheets, scripts, icons), then the usual ones.
+fn static_candidates(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for attr in ["href=\"", "src=\""] {
+        for (i, _) in html.match_indices(attr) {
+            let v = &html[i + attr.len()..];
+            let v = &v[..v.find('"').unwrap_or(0)];
+            let path = v.split(['?', '#']).next().unwrap_or("");
+            let is_static = [".css", ".js", ".png", ".svg", ".ico", ".woff2", ".jpg", ".webp"].iter().any(|e| path.ends_with(e));
+            if is_static && path.starts_with('/') && !path.starts_with("//") && path.len() < 200 && path.bytes().all(|c| c.is_ascii_graphic()) && !out.iter().any(|p| p == path) {
+                out.push(path.to_string());
+            }
+        }
+    }
+    out.truncate(2);
+    out.extend(["/favicon.ico".to_string(), "/robots.txt".to_string()]);
+    out
+}
+
+/// The path as a file server on Linux resolves it: percent-decoded once, `//`
+/// merged, `.` and `..` resolved, case and a trailing `/` kept. A file decoy is
+/// only served when this is exactly its name: `/.ENV`, `/.env/` or `/%252eenv`
+/// are 404s on a real server, so they are 404s here too (and still flagged).
+fn file_server_path(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut dec = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(x), Some(y)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
+                dec.push((x * 16 + y) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        dec.push(b[i]);
+        i += 1;
+    }
+    let s = String::from_utf8_lossy(&dec);
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            x => segs.push(x),
+        }
+    }
+    let mut out = format!("/{}", segs.join("/"));
+    if s.ends_with('/') && out != "/" {
+        out.push('/');
+    }
+    out
+}
+
+/// The real spelling of a (lowercased) bait path: git's own files are upper case.
+fn canonical_case(path: &str) -> String {
+    let Some(rest) = path.strip_prefix("/.git/") else { return path.to_string() };
+    let up = rest.split('/').map(|seg| match seg {
+        "head" | "orig_head" | "fetch_head" | "commit_editmsg" => seg.to_ascii_uppercase(),
+        s => s.to_string(),
+    }).collect::<Vec<_>>().join("/");
+    format!("/.git/{up}")
+}
+
+/// Answer as the app does for a path it doesn't have: its own 404 page and
+/// headers, or nginx's page if none was learned.
+fn not_found(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, raw_path: &str) {
+    let method = req.line[0].as_str();
+    let learned = app.mimic.read().unwrap().not_found.clone();
+    match learned {
+        Some(nf) => {
+            pace(app);
+            let page = nf.for_request(method, raw_path);
+            let mut msg = head_bytes(nf.status, &nf.ctype, page.len(), &nf.style.render(&nf.ctype, &page, 0, None));
+            if method != "HEAD" {
+                msg.extend_from_slice(&page);
+            }
+            let _ = client.write_all(&msg);
+        }
+        None => {
+            let out = Out::new(404, "text/html", "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n".into());
+            respond(st, app, client, out, false, "", Some(req));
+        }
+    }
+}
+
+/// Take about as long as the app does, so decoys don't stand out by being faster.
+fn pace(app: &AppCtx) {
+    let lat = app.lat_us.load(Relaxed);
+    if lat > 0 {
+        let us = (lat * Rng::jitter().range(70, 131) / 100).min(250_000);
+        std::thread::sleep(Duration::from_micros(us));
+    }
 }
 
 // ---------- the request path ----------
@@ -578,7 +733,8 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         let creds = format!("{}\n{}\n{}", req.get("authorization"), req.get("x-api-key"), query);
         let authed = canary::find_kind(secret, &creds, &st.cfg.token_prefix, Some(canary::KIND_API)).is_some();
         let login_ok = method == "POST" && canary::find_kind(secret, &body_text, &st.cfg.token_prefix, Some(canary::KIND_PASSWORD)).is_some();
-        let has_session = req.get("cookie").contains(&format!("{}={session}", decoys::ADMIN_COOKIE));
+        let install = hmac(st.cfg.secret.as_bytes(), &[b"install"]);
+        let has_session = req.get("cookie").contains(&format!("{}={session}", decoys::admin_cookie(&install)));
         let mut keys = canary::mint_all(st.cfg.secret.as_bytes(), sid4, &st.cfg.token_prefix);
         let real_canary = !st.cfg.canary_aws_key_id.is_empty();
         if real_canary {
@@ -604,6 +760,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             body: if let Body::Buffered(b) = &body { b } else { &empty },
             page_size: st.cfg.maze_page_size,
             seed,
+            install,
             keys: &keys,
             stack,
             authed,
@@ -612,9 +769,15 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             has_session,
             session: &session,
         };
-        let mut out = decoys::render(decoy, &ctx);
+        let mut out = if decoys::present(decoy, &render_path, secret) { decoys::render(decoy, &ctx) } else { Out::absent() };
+        // Only the exact name a file server would resolve gets the file.
+        let misspelt = out.file && file_server_path(raw_path) != canonical_case(&path);
+        if out.absent || misspelt || (out.file && !matches!(method, "GET" | "HEAD") && app.mimic.read().unwrap().not_found.is_some()) {
+            st.emit(mk("tripwire", "absorbed", format!("decoy={} answered as not found", decoy.name())), newly);
+            return not_found(st, app, &mut client, &req, raw_path);
+        }
         if out.file && !matches!(method, "GET" | "HEAD") {
-            // what a web server answers for a write to a static file
+            // what nginx answers for a write to a static file
             out = Out::new(405, "text/html", "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n".into());
         }
         if lure != "/_internal" {
@@ -641,7 +804,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             out.delay_ms = Rng::jitter().range(lo, hi + 1);
         }
         let drip = st.cfg.drip_secs > 0 && out.status == 200 && method == "GET" && matches!(decoy, Decoy::Internal | Decoy::Sql);
-        return respond(st, app, &mut client, out, drip, &path, method == "HEAD");
+        return respond(st, app, &mut client, out, drip, &path, Some(&req));
     }
 
     // 3. attack signatures
@@ -663,18 +826,11 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
                 }
                 st.emit(mk("signature", "absorbed", format!("signature={sig}")), true);
                 drain(&mut client, &mut body, st.cfg.max_shadow_body);
-                let learned = app.mimic.read().unwrap().not_found.clone();
-                if let Some(nf) = learned {
-                    let page = nf.for_request(method, raw_path);
-                    let mut msg = head_bytes(nf.status, &nf.ctype, page.len(), &app.mimic.read().unwrap().headers);
-                    if method != "HEAD" {
-                        msg.extend_from_slice(&page);
-                    }
-                    let _ = client.write_all(&msg);
-                    return;
+                if app.mimic.read().unwrap().not_found.is_some() {
+                    return not_found(st, app, &mut client, &req, raw_path);
                 }
                 let json = req.get("accept").contains("json") || req.get("content-type").contains("json");
-                return respond(st, app, &mut client, decoys::signature_reply(json), false, &path, method == "HEAD");
+                return respond(st, app, &mut client, decoys::signature_reply(json), false, &path, Some(&req));
             }
             st.emit(mk("signature", if shadow { "flagged" } else { "logged" }, format!("signature={sig}")), newly);
         }
@@ -748,40 +904,91 @@ fn chunked_done(tail: &[u8]) -> bool {
     tail.ends_with(b"\r\n0\r\n\r\n") || tail == b"0\r\n\r\n"
 }
 
-/// Headers that go with a decoy: what a web server sends for a file, plus the
-/// app's own security headers and session cookie name.
-fn decoy_headers(st: &State, app: &AppCtx, out: &Out, path: &str) -> Vec<(String, String)> {
+/// Content type and headers for a decoy, written the way the app writes its own:
+/// files like its static files, everything else like its pages.
+fn decoy_headers(st: &State, app: &AppCtx, out: &Out, path: &str) -> (String, Vec<(String, String)>) {
     let mimic = app.mimic.read().unwrap().clone();
-    let mut extra: Vec<(String, String)> = Vec::new();
-    if out.file && out.status == 200 {
-        // The "modified" time is fixed per file and install (derived from the secret), and always in the past.
-        let h = hmac(st.cfg.secret.as_bytes(), &[b"mtime", path.as_bytes()]);
-        let mtime = 1_700_000_000 + u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64 % 80_000_000;
-        extra.push(("Last-Modified".into(), http_date(mtime)));
-        extra.push(("ETag".into(), format!("\"{:x}-{:x}\"", mtime, out.body.len())));
-        extra.push(("Accept-Ranges".into(), "bytes".into()));
-    } else {
-        extra.push(("Cache-Control".into(), "no-store".into()));
-    }
+    let file = out.file && out.status == 200;
+    let style = if file { mimic.file.clone().unwrap_or_else(|| Style::file_from_page(&mimic.page)) } else { mimic.page.clone() };
+    // The "modified" time is fixed per file and install (derived from the secret), and always in the past.
+    let h = hmac(st.cfg.secret.as_bytes(), &[b"mtime", path.as_bytes()]);
+    let mtime = 1_700_000_000 + u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64 % 80_000_000;
+    let cookie = match (&mimic.cookie, out.ctype.starts_with("text/html") && !file) {
+        (Some(name), true) => Some(format!("{name}={}; Path=/; HttpOnly; SameSite=Lax", Rng::jitter().word(40).to_lowercase())),
+        _ => None,
+    };
+    let had_cookie_slot = style.has("set-cookie");
+    let mut extra = style.render(out.ctype, out.body.as_bytes(), mtime, cookie.clone());
     extra.extend(out.headers.iter().cloned());
     if let Some(loc) = &out.location {
         extra.push(("Location".into(), loc.clone()));
     }
-    extra.extend(mimic.headers);
-    if let (Some(name), true) = (&mimic.cookie, out.ctype.starts_with("text/html")) {
-        extra.push(("Set-Cookie".into(), format!("{name}={}; Path=/; HttpOnly; SameSite=Lax", Rng::jitter().word(40).to_lowercase())));
+    if let (Some(c), false) = (cookie, had_cookie_slot) {
+        extra.push(("Set-Cookie".into(), c));
     }
-    extra
+    (style.ctype(out.ctype), extra)
 }
 
-/// Send a decoy. With `drip`, the body goes out a few bytes at a time while a
-/// tarpit slot is held — unless all slots are busy, in which case it goes out at once.
-/// With `head_only` (a HEAD request) the headers go out, Content-Length included, and no body.
-fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: bool, path: &str, head_only: bool) {
-    let mut extra = decoy_headers(st, app, &out, path);
-    let body = out.body.as_bytes();
+/// Send a decoy the way a server would: `HEAD` gets headers only, a matching
+/// `If-None-Match` / `If-Modified-Since` gets 304, a `Range` on a file gets 206.
+/// With `drip`, the body goes out a few bytes at a time while a tarpit slot is
+/// held — unless all slots are busy, in which case it goes out at once.
+fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: bool, path: &str, req: Option<&Head>) {
+    let (ctype, mut extra) = decoy_headers(st, app, &out, path);
+    let method = req.map(|r| r.line[0].as_str()).unwrap_or("GET");
+    let head_only = method == "HEAD";
+    let full = out.body.as_bytes();
+    let mut status = out.status;
+    let mut body = full;
+    if let (Some(r), 200, true) = (req, out.status, matches!(method, "GET" | "HEAD")) {
+        let get = |n: &str| extra.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone());
+        let bare = |t: &str| t.trim().trim_start_matches("W/").to_string();
+        let inm = r.get("if-none-match");
+        let fresh = if !inm.is_empty() {
+            get("etag").is_some_and(|e| inm.trim() == "*" || inm.split(',').any(|t| bare(t) == bare(&e)))
+        } else {
+            match (get("last-modified").and_then(|v| style::parse_http_date(&v)), style::parse_http_date(r.get("if-modified-since"))) {
+                (Some(lm), Some(since)) => lm <= since,
+                _ => false,
+            }
+        };
+        if fresh {
+            pace(app);
+            let mut h = "HTTP/1.1 304 Not Modified\r\n".to_string();
+            let dropped = ["set-cookie", "content-type", "content-length"];
+            for (k, v) in extra.iter().filter(|(k, _)| !dropped.iter().any(|d| k.eq_ignore_ascii_case(d))) {
+                h.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection")) {
+                h.push_str("Connection: close\r\n");
+            }
+            h.push_str("\r\n");
+            let _ = client.write_all(h.as_bytes());
+            return;
+        }
+        let ranges = extra.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept-ranges") && v.contains("bytes"));
+        if ranges && !r.get("range").is_empty() {
+            match style::parse_range(r.get("range"), full.len()) {
+                style::Range::Part(a, b) => {
+                    status = 206;
+                    body = &full[a..=b];
+                    // where file servers put it: just before Content-Length
+                    let at = extra.iter().position(|(k, _)| k.eq_ignore_ascii_case("content-length")).unwrap_or(extra.len());
+                    extra.insert(at, ("Content-Range".into(), format!("bytes {a}-{b}/{}", full.len())));
+                }
+                style::Range::Unsatisfiable => {
+                    status = 416;
+                    body = b"";
+                    extra.push(("Content-Range".into(), format!("bytes */{}", full.len())));
+                }
+                style::Range::Full => {}
+            }
+        }
+    }
+    let drip = drip && status == 200;
     if head_only {
-        let _ = client.write_all(&head_bytes(out.status, out.ctype, body.len(), &extra));
+        pace(app);
+        let _ = client.write_all(&head_bytes(status, &ctype, body.len(), &extra));
         return;
     }
     let permit: Option<Permit> = if out.delay_ms > 0 || drip { st.tarpit.try_enter() } else { None };
@@ -791,11 +998,13 @@ fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: boo
     if permit.is_some() && out.delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(out.delay_ms));
         st.stats.tarpit_ms.fetch_add(out.delay_ms, Relaxed);
+    } else {
+        pace(app);
     }
     if permit.is_some() && drip && !body.is_empty() {
         // tell nginx to pass bytes through as they come instead of buffering the whole response
         extra.push(("X-Accel-Buffering".into(), "no".into()));
-        if client.write_all(&head_bytes(out.status, out.ctype, body.len(), &extra)).is_err() {
+        if client.write_all(&head_bytes(status, &ctype, body.len(), &extra)).is_err() {
             return;
         }
         // one piece every ~1.5s, well inside any proxy read timeout
@@ -812,7 +1021,7 @@ fn respond(st: &State, app: &AppCtx, client: &mut TcpStream, out: Out, drip: boo
         }
         return;
     }
-    let mut msg = head_bytes(out.status, out.ctype, body.len(), &extra);
+    let mut msg = head_bytes(status, &ctype, body.len(), &extra);
     msg.extend_from_slice(body);
     let _ = client.write_all(&msg);
 }
@@ -843,8 +1052,23 @@ fn shadow_write(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, si
     st.emit(mk("shadow_write", "swallowed", format!("{total} bytes: {}", preview.chars().take(200).collect::<String>())), true);
 
     let mut rng = Rng::jitter();
-    std::thread::sleep(Duration::from_millis(rng.range(120, 450)));
     let method = req.line[0].as_str();
+    let learned = app.routes.lock().unwrap().get(&route_key(method, &req.line[1])).cloned();
+    if app.app.shadow_json.is_empty() {
+        // Answer the way the app answered this route before (for anyone, the
+        // attacker's own earlier tries included); a route it has never taken a
+        // write on gets its "not found" page. Never the app's real data: bodies
+        // of successful writes are reshaped, cookies are fresh.
+        if let Some(l) = learned {
+            let us = (l.lat_us * rng.range(70, 131) / 100).min(3_000_000);
+            std::thread::sleep(Duration::from_micros(us));
+            return replay_write(app, client, &l, &data);
+        }
+        if app.mimic.read().unwrap().not_found.is_some() {
+            return not_found(st, app, client, req, req.line[1].split('?').next().unwrap_or("/"));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(rng.range(120, 450)));
     let out = if !app.app.shadow_json.is_empty() && !ctype.contains("form") {
         // the answer this app's own API would give, as configured
         let status = if app.app.shadow_status != 0 { app.app.shadow_status } else if method == "POST" { 201 } else { 200 };
@@ -860,12 +1084,96 @@ fn shadow_write(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, si
     } else {
         Out::new(200, "text/plain", "OK".into())
     };
-    respond(st, app, client, out, false, "", false);
+    respond(st, app, client, out, false, "", None);
+}
+
+/// Send what the app sent for this route before, made safe to show someone else:
+/// errors and redirects as they were (ids in a redirect changed), JSON with the
+/// same keys and kinds of values but new values, a fresh session cookie.
+fn replay_write(app: &AppCtx, client: &mut TcpStream, l: &Learned, request_body: &[u8]) {
+    let mut rng = Rng::jitter();
+    let ctype = l.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default();
+    let body: Vec<u8> = match &l.body {
+        Some(b) if l.status >= 300 => b.clone(),
+        Some(b) if ctype.contains("json") => reshape_json(&String::from_utf8_lossy(b), &String::from_utf8_lossy(request_body), &mut rng).into_bytes(),
+        Some(b) if b.len() <= 64 && b.iter().all(|c| c.is_ascii_alphabetic() || c.is_ascii_whitespace() || c.is_ascii_punctuation()) => b.clone(),
+        _ if ctype.contains("json") => br#"{"ok":true}"#.to_vec(),
+        _ => Vec::new(),
+    };
+    let cookie_name = app.mimic.read().unwrap().cookie.clone();
+    let mut style = Style::learn(&l.headers, body.len());
+    style.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"));
+    let mut extra = style.render(&ctype, &body, 0, None);
+    let had_cookie = l.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
+    if let (true, Some(name)) = (had_cookie, cookie_name) {
+        extra.push(("Set-Cookie".into(), format!("{name}={}; Path=/; HttpOnly; SameSite=Lax", rng.word(40).to_lowercase())));
+    }
+    if let Some((_, loc)) = l.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")) {
+        let fresh: String = loc.chars().map(|c| if c.is_ascii_digit() { char::from(b'0' + rng.range(0, 10) as u8) } else { c }).collect();
+        extra.push(("Location".into(), fresh));
+    }
+    let mut msg = head_bytes(l.status, &ctype, body.len(), &extra);
+    msg.extend_from_slice(&body);
+    let _ = client.write_all(&msg);
+}
+
+/// Same JSON shape, new values: numbers keep their number of digits, short
+/// lower-case words (`"saved"`, `"pending"`) and values the client sent stay,
+/// other strings get random characters of the same kinds. Keys never change.
+fn reshape_json(src: &str, request: &str, rng: &mut Rng) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            let mut j = i + 1;
+            while j < b.len() && b[j] != b'"' {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            let j = j.min(b.len() - 1);
+            let s = &src[i + 1..j];
+            let mut k = j + 1;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let is_key = k < b.len() && b[k] == b':';
+            let keep = is_key || s.contains('\\') || (s.len() <= 16 && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_' || c == b'-' || c == b' '))
+                || (!s.is_empty() && request.contains(s));
+            out.push('"');
+            if keep {
+                out.push_str(s);
+            } else {
+                out.extend(s.chars().map(|ch| match ch {
+                    'a'..='z' => char::from(b'a' + rng.range(0, 26) as u8),
+                    'A'..='Z' => char::from(b'A' + rng.range(0, 26) as u8),
+                    '0'..='9' => char::from(b'0' + rng.range(0, 10) as u8),
+                    other => other,
+                }));
+            }
+            out.push('"');
+            i = j + 1;
+        } else if c.is_ascii_digit() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let n = i - start;
+            for d in 0..n {
+                out.push(char::from(b'0' + if d == 0 && n > 1 { rng.range(1, 10) } else { rng.range(0, 10) } as u8));
+            }
+        } else {
+            out.push(c as char);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Pass the request to the real app and relay the answer.
 fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Body, target: Option<&str>) {
     inc(&st.stats.forwarded);
+    let started = Instant::now();
     let timeout = Duration::from_secs(st.cfg.upstream_timeout_secs);
     let mut up = match connect(app) {
         Ok(s) => s,
@@ -923,7 +1231,20 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
         None
     };
 
-    relay_response(&mut up, &mut client, req.line[0] == "HEAD");
+    let timing = (req.line[0] == "GET").then_some((started, &app.lat_us));
+    let write = matches!(req.line[0].as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+    let mut cap: Option<Learned> = None;
+    relay_response(&mut up, &mut client, req.line[0] == "HEAD", timing, write.then_some(&mut cap));
+    if let Some(mut l) = cap {
+        l.lat_us = started.elapsed().as_micros() as u64;
+        let mut routes = app.routes.lock().unwrap();
+        if routes.len() >= MAX_ROUTES {
+            if let Some(k) = routes.keys().next().cloned() {
+                routes.remove(&k);
+            }
+        }
+        routes.insert(route_key(&req.line[0], target.unwrap_or(&req.line[1])), l);
+    }
     let _ = up.shutdown(Shutdown::Both);
     let _ = client.shutdown(Shutdown::Both);
     if let Some(h) = helper {
@@ -933,7 +1254,7 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
 
 /// Relay the app's response verbatim. The head is only read to learn where the
 /// message ends, so we can hang up promptly even if the app keeps its side open.
-fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool) {
+fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, timing: Option<(Instant, &AtomicU64)>, mut cap: Option<&mut Option<Learned>>) {
     let mut sent_any = false;
     loop {
         let Some((raw, rest)) = read_head(up) else {
@@ -953,6 +1274,12 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool) {
             return;
         };
         let status: u16 = h.line[1].parse().unwrap_or(0);
+        if let (Some((t0, lat)), true) = (timing, (200..500).contains(&status)) {
+            // moving average of how long the app takes to start answering a GET
+            let sample = (t0.elapsed().as_micros() as u64).min(2_000_000);
+            let old = lat.load(Relaxed);
+            lat.store(if old == 0 { sample } else { (old * 7 + sample) / 8 }, Relaxed);
+        }
         if status == 101 {
             let _ = up.set_read_timeout(Some(Duration::from_secs(3600)));
             let _ = client.write_all(&rest);
@@ -974,6 +1301,10 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool) {
         }
         let chunked = h.get("transfer-encoding").to_ascii_lowercase().trim_end().ends_with("chunked");
         let len = h.get("content-length").parse::<u64>().ok();
+        if let Some(c) = cap.take() {
+            let whole = !chunked && len.is_some_and(|n| n <= 4096 && rest.len() as u64 >= n) && !h.has("content-encoding");
+            *c = Some(Learned { status, headers: h.headers.clone(), body: whole.then(|| rest[..len.unwrap_or(0) as usize].to_vec()), lat_us: 0 });
+        }
         match (chunked, len) {
             (true, _) => pump_chunked(up, client, rest),
             (false, Some(n)) => {
@@ -1019,13 +1350,13 @@ mod tests {
 
     #[test]
     fn not_found_replay_hides_the_probe() {
-        let nf = NotFound { status: 404, ctype: "text/html".into(), body: b"<pre>Cannot GET /x7probe</pre> /x7probe".to_vec(), probe: "/x7probe".into() };
+        let nf = NotFound { status: 404, ctype: "text/html".into(), body: b"<pre>Cannot GET /x7probe</pre> /x7probe".to_vec(), style: Default::default(), probe: "/x7probe".into() };
         let page = String::from_utf8(nf.for_request("POST", "/a/<b>")).unwrap();
         assert_eq!(page, "<pre>Cannot POST /a/&lt;b&gt;</pre> /a/&lt;b&gt;");
-        let js = NotFound { status: 404, ctype: "application/json".into(), body: br#"{"path":"/x7probe"}"#.to_vec(), probe: "/x7probe".into() };
+        let js = NotFound { status: 404, ctype: "application/json".into(), body: br#"{"path":"/x7probe"}"#.to_vec(), style: Default::default(), probe: "/x7probe".into() };
         assert_eq!(String::from_utf8(js.for_request("GET", "/q\"x")).unwrap(), r#"{"path":"/q\"x"}"#);
         // a page that doesn't echo the path is unchanged
-        let plain = NotFound { status: 404, ctype: "text/html".into(), body: b"<h1>Not found</h1>".to_vec(), probe: "/x7probe".into() };
+        let plain = NotFound { status: 404, ctype: "text/html".into(), body: b"<h1>Not found</h1>".to_vec(), style: Default::default(), probe: "/x7probe".into() };
         assert_eq!(plain.for_request("GET", "/etc/passwd"), b"<h1>Not found</h1>");
     }
 }

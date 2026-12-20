@@ -7,6 +7,7 @@ mod decoys;
 mod detect;
 mod proxy;
 mod state;
+mod style;
 mod util;
 
 use config::Config;
@@ -121,7 +122,7 @@ fn run(cfg: Config) {
     let mut apps = Vec::new();
     for a in &cfg.apps {
         let trips = detect::Tripwires::build(&cfg, &a.disable_tripwires).unwrap_or_else(|e| die(&e));
-        apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default(), addrs: Default::default() }));
+        apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default(), addrs: Default::default(), lat_us: Default::default(), routes: Default::default() }));
     }
     for w in &cfg.warnings {
         eprintln!("warning: config {w}");

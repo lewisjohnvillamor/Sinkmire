@@ -2,6 +2,20 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.9.0 — 2026-12-21
+
+Harder to fingerprint: a review of what a careful scanner or AI agent could compare, and a fix for each.
+
+### Changed
+- **Decoys copy the app's response style:** header order, `ETag` format (Express SHA-1 ETags byte for byte, nginx and Apache formats), charset spelling, `Server` and `X-Powered-By`, learned from one page, one static file and one 404 of the app. The fixed nginx-style file headers and `Cache-Control: no-store` on pages are gone.
+- **Files behave like files:** `Range` (206 / 416), `If-None-Match` and `If-Modified-Since` (304). A write to a fake file gets the app's own answer (`Cannot POST /.env`), not nginx's 405, when the app's 404 is known.
+- **Timing:** decoys and replayed 404s take about as long as the app's own answers (moving average of real responses). The fixed 1.5 s wait on SQL dumps is gone.
+- **Only plausible files exist:** random `*.sql` names, `*/.env` in any directory and every `.env.*` variant were all served. Now `/.env` always, a per-install handful of variants and dumps, nested copies only in usual directories; the rest get the app's 404 (still flagged). `/.ENV`, `/.env/` and `/%252eenv` get a 404 as on a real server.
+- **Coherent `.git`:** `HEAD`, `refs/heads/main`, `packed-refs`, `logs/HEAD`, `ORIG_HEAD`, `description`, `info/exclude` agree with each other; `/.git` itself and unknown files are 404 instead of 403.
+- **Swallowed writes answer like the app did for that route** (status, headers, body; JSON reshaped so no real data is shown; a fresh session cookie). Before, a flagged client got `201 {"ok":true}` even for routes the app 404s — easy to spot by comparing.
+- **Canary keys no longer share a visible run:** the watermark is masked per key kind. The planted password's prefix, the admin cookie name, the fake API's version and the git commit message differ per install (the old `Rk7` prefix was the same everywhere). Keys handed out by older versions are still recognised.
+- `.env.local` / `.env.development` / `.env.staging` look like those environments; SQL dumps are `mysqldump` output on PHP stacks; machine host names and the default "Acme" are replaced by the site's domain name inside decoys.
+
 ## 0.8.2 — 2026-12-21
 
 Safer updates, and fixes from a bug hunt (fuzzing, slow clients, broken apps).
