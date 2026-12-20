@@ -31,6 +31,10 @@ jobs:
           mkdir dist
           cp target/x86_64-unknown-linux-musl/release/sinkmire dist/sinkmire-x86_64
           cp target/aarch64-unknown-linux-musl/release/sinkmire dist/sinkmire-aarch64
+          # the installer pulls the container image of this same release (--traefik)
+          TAG="${{ github.event.release.tag_name }}"
+          sed -i "s/^SINKMIRE_VERSION=\"\"/SINKMIRE_VERSION=\"${TAG#v}\"/" install.sh
+          grep -q "^SINKMIRE_VERSION=\"${TAG#v}\"" install.sh
           # what the one-command installer needs: itself, the uninstaller and the deploy files
           tar -czf dist/sinkmire-deploy.tar.gz install.sh uninstall.sh deploy LICENSE NOTICE
           cp install.sh dist/install.sh
@@ -53,3 +57,25 @@ jobs:
           docker build -t "$image:${TAG#v}" -t "$image:latest" .
           docker push "$image:${TAG#v}"
           docker push "$image:latest"
+
+  # `npx sinkmire ...`: published once the release files above are attached
+  # (the npm script downloads them). Skipped until an NPM_TOKEN secret exists.
+  npm:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "no NPM_TOKEN secret: npm publish skipped"; exit 0; fi
+          cd npm
+          npm version "${TAG#v}" --no-git-tag-version
+          cp ../LICENSE .
+          npm publish --access public
