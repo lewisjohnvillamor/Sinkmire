@@ -4,11 +4,11 @@
 [![CI](https://github.com/lewisjohnvillamor/sinkmire/actions/workflows/ci.yml/badge.svg)](https://github.com/lewisjohnvillamor/sinkmire/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-<p align="center"><img src="docs/img/hero.svg" alt="Sinkmire: tell attack bots yes, give them nothing. Zero third-party libraries, 0.86 MB static binary, about 1 MB of RAM when idle, no telemetry." width="100%"></p>
+<p align="center"><img src="docs/img/hero.svg" alt="Sinkmire: tell attack bots yes, give them nothing. Zero third-party libraries, ~1 MB static binary, about 1 MB of RAM when idle, no telemetry." width="100%"></p>
 
 A deception reverse proxy for servers you already run. Instead of telling AI attack agents and scanners "403, try the next door", it tells them **yes**: fake `.env` files, fake admin panels, a fake internal API and MCP server, and fake keys. Every one of those keys is watermarked, so you can trace it back. Once a client touches bait, **its writes are swallowed**: it gets `200 OK`, but nothing reaches your app.
 
-One static binary under 1 MB, about 1 MB of RAM when idle. **Zero third-party libraries**: `Cargo.lock` lists only Sinkmire itself. No LLM in the request path, no telemetry.
+One static binary of about 1 MB, about 1 MB of RAM when idle. **Zero third-party libraries**: `Cargo.lock` lists only Sinkmire itself. No LLM in the request path, no telemetry.
 
 <p align="center"><img src="docs/img/attacker-journey.svg" alt="What an attacker gets: five steps that each look like progress and are all fake, while a normal visitor passes straight through." width="100%"></p>
 
@@ -121,14 +121,16 @@ A decoy only wastes an attacker's time while it passes for real. Sinkmire adapts
 - **It matches your technology.** Sinkmire works out what the app is built with from its own responses (or you set `stack`), then serves only bait that belongs: a Spring actuator on a Java app, `phpinfo` on a PHP app, a `.env` written the way that framework writes one. Bait for any other technology still flags the client, but the app's own "not found" page answers. On WordPress, the real `/wp-login.php` is left alone.
 - **Logins are selective.** The fake admin rejects guessed passwords like a real one. Only the password planted in the fake files gets in, and it sets a session cookie the pages behind it require.
 - **The internal API wants a token.** It answers `401` until the token from the fake files is presented. Datasets are large but finite, page counts add up, and a record looks the same in a list and on its own page.
-- **Keys survive offline checks.** Right prefixes, lengths and alphabets; the GitHub token carries a valid checksum.
-- **Files look like files.** `Last-Modified`, `ETag`, `Accept-Ranges` and the content type a web server gives a file of that kind.
-- **Absorbed attacks look native.** A payload in a query string is stripped and the app answers the clean request; otherwise the app's own "not found" page is replayed. Swallowed writes can answer in your API's shape (`shadow_json`).
+- **Keys survive offline checks.** Right prefixes, lengths and alphabets; the GitHub token carries a valid checksum. The watermark is masked per key, so one client's keys share no visible characters, and nothing (password prefix, cookie name, API version, commit message) repeats between installs.
+- **Decoys are written in the app's own style.** Sinkmire records one page, one static file and one "not found" answer from the app and copies them: header order, `ETag` format (Express's SHA-1 ETags exactly), charset spelling, `Server` / `X-Powered-By`. Files answer `Range` (206/416) and `If-None-Match` / `If-Modified-Since` (304) like real ones, and decoys take about as long as the app does.
+- **Only plausible files exist.** `/.env` always; a few of its variants and dumps, chosen per install; nested copies only in directories that usually exist. A random name, another case (`/.ENV`), a trailing slash or double encoding gets the app's own 404, as on a real server (the client is still flagged). An exposed `.git` is coherent: `HEAD` → `refs/heads/main` → a commit in `logs/HEAD`.
+- **Absorbed attacks look native.** A payload in a query string is stripped and the app answers the clean request; otherwise the app's own "not found" page is replayed.
+- **Swallowed writes answer like the app.** Sinkmire remembers how the app answered each write route (`POST /login` → `401 {"error":"Invalid credentials"}`), the client's own earlier tries included, and gives a flagged client the same answer, so before/after comparisons match. Successful answers are reshaped (same JSON keys, new values) so no real user's data is shown; a route the app never took a write on gets its 404. `shadow_json` still overrides this.
 - **Consistency is your choice.** `canary_scope = "client"` gives every visitor unique secrets (best tracing, but two visitors can compare notes); `"site"` shows everyone the same.
 
 See what was detected with `curl -s localhost:9099/stats` (the `apps` list).
 
-What still gives it away: data "saved" by a swallowed write never shows up on a later read; the fake keys do not work against the real services (unless you set a [real canary](#real-canary-keys-optional)); and the fake area lives under a path the real app would not have. Sinkmire has not yet been measured against a live attack agent.
+What still gives it away: data "saved" by a swallowed write never shows up on a later read; the fake keys do not work against the real services (unless you set a [real canary](#real-canary-keys-optional)); the fake area lives under a path the real app would not have; with `canary_scope = "client"` two clients see the same file at different sizes; and a framework that never serves dotfiles (Express's default) is shown serving one. Sinkmire has not yet been measured against a live attack agent.
 
 ## Toughness (wasting bots' time, not yours)
 

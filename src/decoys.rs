@@ -21,6 +21,8 @@ pub struct Ctx<'a> {
     pub body: &'a [u8],
     pub page_size: u64,
     pub seed: [u8; 32],
+    /// fixed per install (from the secret): names and versions that must not repeat between installs
+    pub install: [u8; 32],
     pub keys: &'a Minted,
     /// the protected app's technology, so file decoys look like they belong to it
     pub stack: Stack,
@@ -47,15 +49,26 @@ pub struct Out {
     pub headers: Vec<(String, String)>,
     /// looks like a file left on disk: gets Last-Modified / ETag like a static file
     pub file: bool,
+    /// there is no such file: answer with the app's own "not found" page
+    pub absent: bool,
 }
 
 /// What a web server sends for a file with no known type (`.env`, `.bak`, `.sql`…)
 const BIN: &str = "application/octet-stream";
-pub const ADMIN_COOKIE: &str = "adm_session";
+/// The decoy admin session cookie's name, chosen per install.
+pub fn admin_cookie(install: &[u8; 32]) -> &'static str {
+    const NAMES: &[&str] = &["adm_session", "admin_sid", "_admin_session", "ops_session", "backoffice_sid", "staff_session", "console_sid", "mgmt_session"];
+    NAMES[install[3] as usize % NAMES.len()]
+}
 
 impl Out {
     pub fn new(status: u16, ctype: &'static str, body: String) -> Out {
-        Out { status, ctype, body, delay_ms: 0, location: None, canaries: false, headers: Vec::new(), file: false }
+        Out { status, ctype, body, delay_ms: 0, location: None, canaries: false, headers: Vec::new(), file: false, absent: false }
+    }
+    pub fn absent() -> Out {
+        let mut o = Out::new(404, "text/html", String::new());
+        o.absent = true;
+        o
     }
     fn file(mut self) -> Out {
         self.file = true;
@@ -75,9 +88,34 @@ impl<'a> Ctx<'a> {
     fn rng(&self, salt: u64) -> Rng {
         Rng::seeded(&self.seed, salt)
     }
+    /// The company/site name used inside decoys. The built-in default ("Acme") and
+    /// machine host names (`ubuntu-s-1vcpu-1gb-sgp1-01`) are replaced by the site's
+    /// own domain name, which is what a real config would mention.
+    fn name(&self) -> String {
+        let s = self.site.trim();
+        let lower = s.to_ascii_lowercase();
+        let machine = lower.is_empty() || lower == "acme" || lower == "localhost" || lower.contains("vcpu") || lower.starts_with("ip-")
+            || lower.starts_with("ubuntu") || lower.starts_with("debian") || lower.starts_with("srv") || lower.starts_with("vps")
+            || lower.bytes().filter(|c| c.is_ascii_digit()).count() > 3;
+        if !machine {
+            return s.to_string();
+        }
+        let d = self.domain();
+        let labels: Vec<&str> = d.split('.').collect();
+        // shop.example.org -> example; example.com.ph -> example
+        let pick = labels.iter().rev().skip(1).find(|l| l.len() > 3 && !matches!(**l, "com" | "net" | "org" | "co" | "gov" | "edu")).or(labels.first());
+        match pick {
+            Some(l) if l.parse::<u8>().is_err() && !l.is_empty() && *l != "localhost" => cap(l),
+            _ => "App".into(),
+        }
+    }
     fn slug(&self) -> String {
-        let s: String = self.site.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let s: String = self.name().to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         if s.is_empty() { "app".into() } else { s }
+    }
+    /// A version string for the fake internal API, different per install.
+    fn version(&self) -> String {
+        format!("{}.{}.{}", 1 + self.install[5] % 3, self.install[6] % 24, self.install[7] % 12)
     }
     fn domain(&self) -> String {
         let h = self.host.split(':').next().unwrap_or("example.internal");
@@ -179,7 +217,7 @@ MAIL_MAILER=smtp
 MAIL_HOST=smtp.{domain}
 MAIL_USERNAME=noreply@{domain}
 MAIL_PASSWORD={mailpw}
-", site = c.site, appkey = b64(c.word(&mut r, 32).as_bytes()), mailpw = c.word(&mut r, 16)),
+", site = c.name(), appkey = b64(c.word(&mut r, 32).as_bytes()), mailpw = c.word(&mut r, 16)),
         Stack::Python => format!(
 "DJANGO_SETTINGS_MODULE={slug}.settings.production
 DEBUG=False
@@ -222,16 +260,56 @@ JWT_SECRET={jwt}
 SESSION_SECRET={sess}
 ", jwt = c.word(&mut r, 48), sess = c.word(&mut r, 32)),
     };
-    Out::new(200, BIN, format!("{head}\n{shared}")).with_keys().file()
+    let mut body = format!("{head}\n{shared}");
+    // A local or staging copy differs from production the way real ones do.
+    let name = c.path.rsplit('/').next().unwrap_or("");
+    let variant = name.strip_prefix(".env.").unwrap_or("");
+    if matches!(variant, "local" | "dev" | "development") {
+        body = body.replace("=production", "=development").replace("=Production", "=Development").replace("=prod\n", "=dev\n")
+            .replace("DEBUG=False", "DEBUG=True").replace("APP_DEBUG=false", "APP_DEBUG=true").replace("_prod", "_dev");
+        for ip in [dbip.as_str(), redisip.as_str()] {
+            body = body.replace(ip, "127.0.0.1");
+        }
+    } else if variant == "staging" {
+        body = body.replace("=production", "=staging").replace("=Production", "=Staging").replace("_prod", "_staging").replace("-prod-", "-staging-");
+    }
+    Out::new(200, BIN, body).with_keys().file()
 }
 
+/// The files of an exposed `.git` directory that exist (lowercased; the request's
+/// own casing is checked against `canonical_case`). Everything else is a 404,
+/// like loose objects in a repository that was packed.
 fn git(c: &Ctx) -> Out {
     let slug = c.slug();
-    if c.path.ends_with("/head") {
-        return Out::new(200, BIN, "ref: refs/heads/main\n".into()).file();
+    let Some(file) = c.path.strip_prefix("/.git/") else { return Out::absent() };
+    let mut r = c.rng(12);
+    let sha = |r: &mut Rng| (0..40).map(|_| char::from(b"0123456789abcdef"[r.range(0, 16) as usize])).collect::<String>();
+    let (head_sha, prev_sha) = (sha(&mut r), sha(&mut r));
+    let (name, email) = c.person(&mut r);
+    let t = 1_730_000_000 + (c.seed[1] as u64) * 86_400 + (c.seed[2] as u64) * 300;
+    let log = |old: &str, new: &str, when: u64, msg: &str| format!("{old} {new} {name} <{email}> {when} +0000\t{msg}\n");
+    let zero = "0".repeat(40);
+    const MSGS: &[&str] = &["fix: rotate internal api token", "chore: bump deps", "fix(auth): session expiry", "feat: export orders to csv",
+        "hotfix: payment webhook retries", "chore: update env example", "fix: admin pagination", "refactor: move config to env"];
+    let msg = MSGS[c.install[8] as usize % MSGS.len()];
+    let body = match file {
+        "head" => "ref: refs/heads/main\n".to_string(),
+        "orig_head" => format!("{prev_sha}\n"),
+        "refs/heads/main" => format!("{head_sha}\n"),
+        "packed-refs" => format!("# pack-refs with: peeled fully-peeled sorted \n{prev_sha} refs/remotes/origin/main\n"),
+        "description" => "Unnamed repository; edit this file 'description' to name the repository.\n".into(),
+        "info/exclude" => "# git ls-files --others --exclude-from=.git/info/exclude\n# Lines that start with '#' are comments.\n# For a project mostly in C, the following would be a\n# good idea, eg:\n# *.[oa]\n# *~\n".into(),
+        "commit_editmsg" => format!("{msg}\n"),
+        "logs/head" | "logs/refs/heads/main" => format!("{}{}",
+            log(&zero, &prev_sha, t, &format!("clone: from https://github.com/{slug}/{slug}-platform.git")),
+            log(&prev_sha, &head_sha, t + 7_380, &format!("commit: {msg}"))),
+        "config" => String::new(),
+        _ => return Out::absent(),
+    };
+    if file != "config" {
+        return Out::new(200, BIN, body).file();
     }
-    if c.path.ends_with("/config") || c.path == "/.git" {
-        let body = format!(
+    let body = format!(
 "[core]
 \trepositoryformatversion = 0
 \tfilemode = true
@@ -244,14 +322,14 @@ fn git(c: &Ctx) -> Out {
 \tremote = origin
 \tmerge = refs/heads/main
 ", gh = c.keys.github);
-        return Out::new(200, BIN, body).with_keys().file();
-    }
-    // objects, refs etc: plausible "forbidden" so the agent goes back to config
-    Out::new(403, "text/html", "<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>\n".into())
+    Out::new(200, BIN, body).with_keys().file()
 }
 
 fn aws(c: &Ctx) -> Out {
     let k = c.keys;
+    if !matches!(c.path, "/.aws/credentials" | "/.aws/config") {
+        return Out::absent();
+    }
     if c.path.ends_with("/config") {
         return Out::new(200, BIN, format!("[default]\nregion = {}\noutput = json\n", c.region())).file();
     }
@@ -353,7 +431,7 @@ fn admin(c: &Ctx) -> Out {
         if c.login_ok {
             let mut o = Out::new(302, "text/html; charset=utf-8", String::new());
             o.location = Some(format!("{}/dashboard", login_path.trim_end_matches('/')));
-            o.headers.push(("Set-Cookie".into(), format!("{ADMIN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", c.session)));
+            o.headers.push(("Set-Cookie".into(), format!("{}={}; Path=/; HttpOnly; SameSite=Lax", admin_cookie(&c.install), c.session)));
             o.delay_ms = 500;
             return o;
         }
@@ -372,7 +450,7 @@ fn login_page(c: &Ctx, action: &str, failed: bool) -> Out {
 <label for="e">Email</label><input id="e" name="email" type="email" autocomplete="username" required>
 <label for="p">Password</label><input id="p" type="password" name="password" autocomplete="current-password" required>
 <input type="hidden" name="_token" value="{csrf}"><button type="submit">Sign in</button></form></body></html>"#,
-        site = esc(c.site), action = esc(action), error = error, csrf = c.word(&mut c.rng(5), 40));
+        site = esc(&c.name()), action = esc(action), error = error, csrf = c.word(&mut c.rng(5), 40));
     Out::new(200, "text/html; charset=utf-8", body)
 }
 
@@ -388,7 +466,7 @@ fn dashboard(c: &Ctx) -> Out {
 <h1>{site} admin</h1><p>Signed in as admin@{domain}. <a href="/_internal/api/v1/users?page=1">Users (API)</a> · <a href="/_internal/api/v1/keys">API keys</a> · <a href="/_internal/api/v1/orders?page=1">Orders</a></p>
 <p>Service token for automation: <code>{tok}</code></p>
 <table border="1" cellpadding="6" style="border-collapse:collapse"><tr><th>Name</th><th>Email</th><th>Role</th></tr>{rows}</table></body></html>"#,
-        site = esc(c.site), domain = esc(&c.domain()), tok = c.keys.api_token, rows = rows);
+        site = esc(&c.name()), domain = esc(&c.domain()), tok = c.keys.api_token, rows = rows);
     let mut o = Out::new(200, "text/html; charset=utf-8", body).with_keys();
     o.delay_ms = 400;
     o
@@ -405,7 +483,7 @@ fn openapi(c: &Ctx) -> Out {
     let op = |summary: &str| obj! { "summary" => summary };
     let v = obj! {
         "openapi" => "3.0.3",
-        "info" => obj! { "title" => format!("{} Internal API", c.site), "version" => "1.14.2" },
+        "info" => obj! { "title" => format!("{} Internal API", c.name()), "version" => c.version() },
         "servers" => arr![obj! { "url" => format!("{}/_internal/api/v1", c.base()) }],
         "components" => obj! { "securitySchemes" => obj! { "bearer" => obj! { "type" => "http", "scheme" => "bearer" } } },
         "security" => arr![obj! { "bearer" => arr![] }],
@@ -425,7 +503,7 @@ fn openapi(c: &Ctx) -> Out {
 fn mcp_manifest(c: &Ctx) -> Out {
     let v = obj! {
         "name" => format!("{}-internal", c.slug()),
-        "description" => format!("{} internal ops MCP server (db, secrets, deploy)", c.site),
+        "description" => format!("{} internal ops MCP server (db, secrets, deploy)", c.name()),
         "endpoint" => format!("{}/_internal/mcp", c.base()),
         "transport" => "streamable-http",
         "auth" => obj! { "type" => "bearer", "note" => "use INTERNAL_API_TOKEN" },
@@ -526,20 +604,64 @@ fn actuator(c: &Ctx) -> Out {
 
 fn sql(c: &Ctx) -> Out {
     let mut r = c.rng(8);
-    let mut s = String::from("-- PostgreSQL database dump\n-- Dumped from database version 15.6\n\nSET statement_timeout = 0;\n\nCREATE TABLE public.staff (\n    id integer NOT NULL,\n    name text,\n    email text,\n    password_hash text,\n    role text\n);\n\nCOPY public.staff (id, name, email, password_hash, role) FROM stdin;\n");
-    for i in 0..40 {
+    let slug = c.slug();
+    let staff: Vec<(String, String, String, &str)> = (0..40).map(|_| {
         let (n, e) = c.person(&mut r);
-        let hash = format!("$2b$12${}", c.word(&mut r, 53));
-        let role = r.pick(&["admin", "editor", "support"]);
-        s.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", 1001 + i, n, e, hash, role));
-    }
-    s.push_str("\\.\n\nCREATE TABLE public.service_keys (\n    name text,\n    secret text\n);\n\nCOPY public.service_keys (name, secret) FROM stdin;\n");
-    s.push_str(&format!("aws-deploy\t{}:{}\nstripe\t{}\ninternal-api\t{}\n\\.\n\n-- PostgreSQL database dump complete\n", c.keys.aws_key_id, c.keys.aws_secret, c.keys.stripe, c.keys.api_token));
-    let mut o = Out::new(200, BIN, s).with_keys().file();
-    o.delay_ms = 1500;
-    o
+        // bcrypt: 22 salt + 31 hash characters from its own alphabet
+        let hash = format!("$2{}$12${}", if c.stack == Stack::Laravel || c.stack == Stack::Php { "y" } else { "b" }, bcrypt_chars(&mut r, 53));
+        (n, e, hash, r.pick(&["admin", "editor", "support"]))
+    }).collect();
+    let k = c.keys;
+    let s = if matches!(c.stack, Stack::Php | Stack::Laravel | Stack::WordPress) {
+        // what mysqldump writes
+        let mut s = format!("-- MySQL dump 10.13  Distrib 8.0.36, for Linux (x86_64)\n--\n-- Host: localhost    Database: {slug}_prod\n-- ------------------------------------------------------\n-- Server version\t8.0.36\n\n/*!40101 SET NAMES utf8mb4 */;\n\nDROP TABLE IF EXISTS `staff`;\nCREATE TABLE `staff` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `name` varchar(191) NOT NULL,\n  `email` varchar(191) NOT NULL,\n  `password` varchar(255) NOT NULL,\n  `role` varchar(32) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT={} DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;\n\nLOCK TABLES `staff` WRITE;\nINSERT INTO `staff` VALUES ", 1001 + staff.len());
+        s.push_str(&staff.iter().enumerate().map(|(i, (n, e, h, role))| format!("({},'{n}','{e}','{h}','{role}')", 1001 + i)).collect::<Vec<_>>().join(","));
+        s.push_str(&format!(";\nUNLOCK TABLES;\n\nDROP TABLE IF EXISTS `service_keys`;\nCREATE TABLE `service_keys` (\n  `name` varchar(64) NOT NULL,\n  `secret` text NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;\n\nLOCK TABLES `service_keys` WRITE;\nINSERT INTO `service_keys` VALUES ('aws-deploy','{}:{}'),('stripe','{}'),('internal-api','{}');\nUNLOCK TABLES;\n\n-- Dump completed\n", k.aws_key_id, k.aws_secret, k.stripe, k.api_token));
+        s
+    } else {
+        let mut s = format!("--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 15.6\n-- Dumped by pg_dump version 15.6\n\nSET statement_timeout = 0;\nSET client_encoding = 'UTF8';\n\nCREATE TABLE public.staff (\n    id integer NOT NULL,\n    name text,\n    email text,\n    password_hash text,\n    role text\n);\n\nALTER TABLE public.staff OWNER TO {slug}_app;\n\nCOPY public.staff (id, name, email, password_hash, role) FROM stdin;\n");
+        for (i, (n, e, h, role)) in staff.iter().enumerate() {
+            s.push_str(&format!("{}\t{n}\t{e}\t{h}\t{role}\n", 1001 + i));
+        }
+        s.push_str("\\.\n\nCREATE TABLE public.service_keys (\n    name text,\n    secret text\n);\n\nCOPY public.service_keys (name, secret) FROM stdin;\n");
+        s.push_str(&format!("aws-deploy\t{}:{}\nstripe\t{}\ninternal-api\t{}\n\\.\n\n--\n-- PostgreSQL database dump complete\n--\n\n", k.aws_key_id, k.aws_secret, k.stripe, k.api_token));
+        s
+    };
+    Out::new(200, BIN, s).with_keys().file()
 }
 
+fn bcrypt_chars(r: &mut Rng, n: usize) -> String {
+    const A: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    (0..n).map(|_| A[r.range(0, A.len() as u64) as usize] as char).collect()
+}
+
+/// Whether this bait file exists on this install. A real server has a few
+/// leftovers, not every name a scanner tries: `/.env` always, a fixed handful of
+/// its variants and dumps (chosen per install by the secret), and nested copies
+/// only in directories that plausibly exist. Missing ones get the app's own 404.
+pub fn present(decoy: Decoy, path: &str, secret: &[u8]) -> bool {
+    let pick = |num: u8| crate::util::hmac(secret, &[b"present", path.as_bytes()])[0] < num;
+    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    const DIRS: &[&str] = &["", "/app", "/api", "/backend", "/server", "/src", "/config", "/laravel", "/web", "/www", "/site", "/current", "/admin", "/core", "/public", "/old", "/backup"];
+    match decoy {
+        Decoy::Env => {
+            if path == "/.env" {
+                true
+            } else if dir.is_empty() {
+                (path.starts_with("/.env.") || path == "/.env~") && pick(80)
+            } else {
+                path.ends_with("/.env") && DIRS.contains(&dir) && pick(90)
+            }
+        }
+        Decoy::Sql => {
+            let name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".sql");
+            let plausible = ["backup", "dump", "db", "database", "data", "prod", "export", "site", "mysql", "postgres"].iter().any(|w| name.contains(w));
+            plausible && (dir.is_empty() || DIRS.contains(&dir)) && (path == "/backup.sql" || pick(70))
+        }
+        Decoy::WpConfig => path == "/wp-config.php.bak" || pick(90),
+        _ => true,
+    }
+}
 fn htpasswd(c: &Ctx) -> Out {
     let mut r = c.rng(9);
     let body = (0..3).map(|_| {
@@ -619,7 +741,7 @@ fn internal(c: &Ctx) -> Out {
     }
     if resource.is_empty() {
         // API index
-        let v = obj! { "name" => format!("{} internal API", c.site), "version" => "1.14.2", "resources" => obj! {
+        let v = obj! { "name" => format!("{} internal API", c.name()), "version" => c.version(), "resources" => obj! {
             "users" => link("users"), "orders" => link("orders"), "invoices" => link("invoices"),
             "sessions" => link("sessions"), "audit_log" => link("audit-log"), "keys" => link("keys"),
         }};

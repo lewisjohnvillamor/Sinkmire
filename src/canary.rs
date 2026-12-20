@@ -5,6 +5,11 @@
 //!
 //! The keys are shaped like the real thing so they survive offline checks:
 //! right prefixes, lengths and alphabets, and a valid checksum on the GitHub token.
+//!
+//! The core is XORed with a per-kind mask before it is written, so the keys
+//! handed to one client share no visible characters (the owner bytes would
+//! otherwise start every key with the same run). Keys from before the mask
+//! (Sinkmire 0.8.2 and older) are still recognised.
 
 use crate::util::{b32, b64, base62, crc32, ct_eq, hmac, unb32};
 
@@ -15,7 +20,26 @@ pub const KIND_API: u8 = 4;
 pub const KIND_PASSWORD: u8 = 5;
 
 const STRIPE_PREFIX: &str = "sk_live_51";
-const PASSWORD_PREFIX: &str = "Rk7";
+/// The prefix of planted passwords before 0.8.3; the same on every install.
+const LEGACY_PASSWORD_PREFIX: &str = "Rk7";
+
+/// The planted password's 3-character prefix: fixed per install, different between installs.
+fn password_prefix(secret: &[u8]) -> String {
+    let h = hmac(secret, &[b"pwprefix"]);
+    const UP: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const LO: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
+    format!("{}{}{}", UP[h[0] as usize % UP.len()] as char, LO[h[1] as usize % LO.len()] as char, (b'2' + h[2] % 8) as char)
+}
+
+/// Hide the core: XOR with a mask that depends on the install and the kind of key.
+fn masked(secret: &[u8], core: &[u8; 10]) -> [u8; 10] {
+    let m = hmac(secret, &[b"mask", &[core[4]]]);
+    let mut out = *core;
+    for (o, k) in out.iter_mut().zip(m) {
+        *o ^= k;
+    }
+    out
+}
 
 pub fn kind_name(k: u8) -> &'static str {
     match k {
@@ -58,7 +82,7 @@ fn filler(secret: &[u8], core: &[u8], n: usize) -> String {
 /// as a run of lower-case letters. Decoding ignores case.
 fn mixed(secret: &[u8], core: &[u8; 10]) -> String {
     let bits = hmac(secret, &[b"case", core]);
-    b32(core).chars().enumerate().map(|(i, ch)| if bits[i] & 1 == 0 { ch.to_ascii_lowercase() } else { ch }).collect()
+    b32(&masked(secret, core)).chars().enumerate().map(|(i, ch)| if bits[i] & 1 == 0 { ch.to_ascii_lowercase() } else { ch }).collect()
 }
 
 pub struct Minted {
@@ -80,13 +104,13 @@ pub fn mint_all(secret: &[u8], owner: [u8; 4], api_prefix: &str) -> Minted {
     let gh_body = format!("{}{}", mixed(secret, &gh), filler(secret, &gh, 14));
     Minted {
         // AWS: "AKIA" + 16 upper-case base-32 characters; secret is 40 base-64 characters
-        aws_key_id: format!("AKIA{}", b32(&aws)),
+        aws_key_id: format!("AKIA{}", b32(&masked(secret, &aws))),
         aws_secret: b64(&hmac(secret, &[b"awssecret", &aws])[..30]),
         // Stripe live secret key: "sk_live_51" + 97 alphanumerics
         stripe: format!("{STRIPE_PREFIX}{}{}", mixed(secret, &stripe), filler(secret, &stripe, 81)),
         github: format!("ghp_{gh_body}{}", base62(crc32(gh_body.as_bytes()) as u64, 6)),
         api_token: format!("{api_prefix}{}{}", mixed(secret, &api), filler(secret, &api, 24)),
-        admin_password: format!("{PASSWORD_PREFIX}{}", mixed(secret, &pw)),
+        admin_password: format!("{}{}", password_prefix(secret), mixed(secret, &pw)),
     }
 }
 
@@ -103,19 +127,38 @@ pub fn find(secret: &[u8], text: &str, api_prefix: &str) -> Option<Reuse> {
 /// Like `find`, but only accepts one kind of key.
 pub fn find_kind(secret: &[u8], text: &str, api_prefix: &str, want: Option<u8>) -> Option<Reuse> {
     let bytes = text.as_bytes();
-    for prefix in ["AKIA", STRIPE_PREFIX, "ghp_", api_prefix, PASSWORD_PREFIX] {
+    let pw_prefix = password_prefix(secret);
+    // which kind of key each prefix carries (None: the API prefix is chosen by the config)
+    let prefixes: [(&str, Option<u8>); 6] = [("AKIA", Some(KIND_AWS)), (STRIPE_PREFIX, Some(KIND_STRIPE)), ("ghp_", Some(KIND_GITHUB)),
+        (api_prefix, Some(KIND_API)), (pw_prefix.as_str(), Some(KIND_PASSWORD)), (LEGACY_PASSWORD_PREFIX, Some(KIND_PASSWORD))];
+    for (prefix, kind) in prefixes {
+        if prefix.is_empty() {
+            continue;
+        }
         let mut from = 0;
         while let Some(p) = text[from..].find(prefix) {
             let start = from + p + prefix.len();
             from = from + p + 1;
             let Some(enc) = bytes.get(start..start + 16) else { break };
             let Some(raw) = std::str::from_utf8(enc).ok().and_then(unb32) else { continue };
-            if raw.len() != 10 || want.map(|k| k != raw[4]).unwrap_or(false) {
-                continue;
-            }
-            let owner = [raw[0], raw[1], raw[2], raw[3]];
-            if ct_eq(&core(secret, owner, raw[4])[5..], &raw[5..]) {
-                return Some(Reuse { owner, kind: raw[4] });
+            let Ok(raw) = <[u8; 10]>::try_from(raw.as_slice()) else { continue };
+            // masked (current) first, then as written by older versions
+            let unmasked = kind.map(|k| {
+                let m = hmac(secret, &[b"mask", &[k]]);
+                let mut c = raw;
+                for (o, x) in c.iter_mut().zip(m) {
+                    *o ^= x;
+                }
+                c
+            });
+            for c in unmasked.into_iter().chain([raw]) {
+                if want.is_some_and(|k| k != c[4]) {
+                    continue;
+                }
+                let owner = [c[0], c[1], c[2], c[3]];
+                if ct_eq(&core(secret, owner, c[4])[5..], &c[5..]) {
+                    return Some(Reuse { owner, kind: c[4] });
+                }
             }
         }
     }
@@ -142,6 +185,29 @@ mod tests {
         // kind filter, and form-encoded passwords
         assert!(find_kind(S, &m.github, "ops_tok_", Some(KIND_API)).is_none());
         assert!(find_kind(S, &format!("log=admin&pwd={}&x=1", m.admin_password), "ops_tok_", Some(KIND_PASSWORD)).is_some());
+    }
+
+    #[test]
+    fn one_clients_keys_share_no_visible_run() {
+        let m = mint_all(S, [1, 2, 3, 4], "ops_tok_");
+        let aws = m.aws_key_id[4..11].to_ascii_lowercase();
+        for k in [&m.stripe[10..], &m.github[4..], &m.api_token[8..], &m.admin_password[3..]] {
+            assert!(!k.to_ascii_lowercase().contains(&aws), "{k} repeats {aws}");
+        }
+        // the password prefix differs between installs and is not the old fixed one
+        assert_ne!(password_prefix(S), password_prefix(b"another-secret-another-secret-xx"));
+        assert!(m.admin_password.starts_with(&password_prefix(S)));
+    }
+
+    #[test]
+    fn keys_from_older_versions_still_match() {
+        let owner = [5, 6, 7, 8];
+        let aws = core(S, owner, KIND_AWS);
+        let old_aws = format!("AKIA{}", b32(&aws));
+        let pw = core(S, owner, KIND_PASSWORD);
+        let old_pw = format!("Rk7{}", b32(&pw).to_ascii_lowercase());
+        assert_eq!(find(S, &old_aws, "ops_tok_").map(|r| (r.owner, r.kind)), Some((owner, KIND_AWS)));
+        assert_eq!(find_kind(S, &format!("pwd={old_pw}"), "ops_tok_", Some(KIND_PASSWORD)).map(|r| r.owner), Some(owner));
     }
 
     #[test]

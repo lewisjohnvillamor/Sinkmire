@@ -34,11 +34,11 @@ b = [t(48, 92, "Sinkmire", 54, INK, 700),
      t(48, 132, "Tell attack bots yes. Give them nothing.", 22, AQUA, 600),
      t(48, 166, "A deception proxy for servers you already run: fake secrets, fake admin panels and a fake", 15.5, INK2),
      t(48, 188, "internal API that waste an AI attack agent's time and tokens while your real app stays untouched.", 15.5, INK2)]
-tiles = [("0", "third-party libraries"), ("0.86 MB", "static binary"), ("~1 MB", "RAM when idle"), ("0", "telemetry")]
+tiles = [("0", "third-party libraries"), ("~1 MB", "static binary"), ("~1 MB", "RAM when idle"), ("0", "telemetry")]
 for i, (big, small) in enumerate(tiles):
     x = 48 + i * 219
     b += [box(x, 222, 207, 92), t(x + 20, 266, big, 30, INK, 700), t(x + 20, 292, small, 14, INK2)]
-svg("hero.svg", 346, b, "Sinkmire: a deception proxy with zero third-party libraries, a 0.86 MB binary, about 1 MB of idle RAM and no telemetry")
+svg("hero.svg", 346, b, "Sinkmire: a deception proxy with zero third-party libraries, a ~1 MB binary, about 1 MB of idle RAM and no telemetry")
 
 # ---------- 2. architecture ----------
 b = [t(48, 50, "Where it sits", 22, INK, 700), t(48, 76, "Between your reverse proxy and your app. If Sinkmire stops, the proxy goes straight to the app.", 15, INK2)]
