@@ -1,5 +1,8 @@
 # Sinkmire
 
+[![CI](https://github.com/lewisjohnvillamor/sinkmire/actions/workflows/ci.yml/badge.svg)](https://github.com/lewisjohnvillamor/sinkmire/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 <p align="center"><img src="docs/img/hero.svg" alt="Sinkmire: tell attack bots yes, give them nothing. Zero third-party libraries, 0.86 MB static binary, about 1 MB of RAM when idle, no telemetry." width="100%"></p>
 
 A deception reverse proxy for servers you already run. Instead of telling AI attack agents and scanners "403, try the next door", it tells them **yes**: fake `.env` files, fake admin panels, a fake internal API and MCP server, and fake keys. Every one of those keys is watermarked, so you can trace it back. Once a client touches bait, **its writes are swallowed**: it gets `200 OK`, but nothing reaches your app.
@@ -121,8 +124,17 @@ Alerts: set `[alerts]` to `discord`, `slack`, `telegram` or `generic` (raw JSON 
 
 Admin endpoints bind to `127.0.0.1:9099` only. Never expose them.
 
-## Docker
-If your apps run in Docker with nginx on the host: `docker compose -f deploy/docker-compose.yml up -d` (host networking, same config file). Make `/var/lib/sinkmire` writable by UID 65534. The Docker path is provided as-is and is less tested than the systemd install.
+## Coolify, Traefik and other proxies in Docker
+
+Sinkmire also runs as a container between a Docker-based proxy and your app: **Traefik (Coolify's proxy) → Sinkmire → app**. Give the domain to the Sinkmire service, set `trusted_proxies` to the proxy's Docker network so visitors can be told apart, and point `upstream` at the app's service name. Sinkmire follows the app to its new address on every redeploy.
+
+Step by step, including Cloudflare and an optional fail-open route: **[docs/coolify.md](docs/coolify.md)**. Example files are in [`deploy/coolify/`](deploy/coolify/).
+
+This path is newer than the nginx installer and has not yet been run on a live Coolify server; try it on a non-production app first.
+
+## Docker with nginx on the host
+
+`docker compose -f deploy/docker-compose.yml up -d` (host networking, same config file as the systemd install). The image is built from the `Dockerfile` in the repo root.
 
 ## No dependencies
 
@@ -151,6 +163,10 @@ cargo test --release
 For a fully static binary: `rustup target add x86_64-unknown-linux-musl && cargo build --release --target x86_64-unknown-linux-musl`.
 
 The installer looks for a binary in `bin/`, then downloads the latest release binary (SHA-256 verified), then falls back to `cargo build`.
+
+## Contributing
+
+Bug reports and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports go through [SECURITY.md](SECURITY.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

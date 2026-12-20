@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable && rustup component add clippy
+      - name: No third-party dependencies
+        run: |
+          count=$(grep -c '^\[\[package\]\]' Cargo.lock)
+          if [ "$count" -ne 1 ]; then echo "Cargo.lock lists $count packages; Sinkmire must have none besides itself"; exit 1; fi
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+      - name: Lint (static analysis)
+        run: cargo clippy --release --all-targets --locked -- -D warnings
+      - name: Shell scripts parse
+        run: bash -n install.sh && bash -n uninstall.sh

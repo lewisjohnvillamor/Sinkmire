@@ -2,7 +2,7 @@
 //! `key = "string" | number | true/false | [list]`, one `[alerts]` table and
 //! repeated `[[app]]` tables. Unknown keys are errors, so typos don't pass silently.
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -16,8 +16,9 @@ pub enum Mode {
 pub struct App {
     pub name: String,
     pub listen: SocketAddr,
+    /// host:port of the real app. A hostname (e.g. a Docker service name) is looked up
+    /// again as the app is redeployed, so a new container IP is picked up by itself.
     pub upstream: String,
-    pub upstream_addr: SocketAddr,
     pub public_host: String,
     pub disable_tripwires: Vec<String>,
 }
@@ -53,6 +54,11 @@ pub struct Config {
     pub session_ttl_secs: u64,
     pub ip_flag_secs: u64,
     pub allow_nets: Vec<(IpAddr, u8)>,
+    /// Reverse proxies (besides localhost) whose client-IP headers are believed,
+    /// e.g. the Docker network Traefik connects from.
+    pub trusted_proxies: Vec<(IpAddr, u8)>,
+    /// If set, this exact path answers "ok" on the app port, for a proxy's health check.
+    pub health_path: String,
     pub disable_tripwires: Vec<String>,
     pub extra_tripwires: Vec<ExtraTrip>,
     pub alerts: Alerts,
@@ -192,7 +198,14 @@ pub fn cidr_contains(net: &(IpAddr, u8), ip: &IpAddr) -> bool {
 }
 
 impl Config {
+    /// Loads the config from the `SINKMIRE_CONFIG_TOML` environment variable when it is
+    /// set (handy in containers), otherwise from the file.
     pub fn load(path: &str) -> Result<Config, String> {
+        if let Ok(raw) = std::env::var("SINKMIRE_CONFIG_TOML") {
+            if !raw.trim().is_empty() {
+                return Config::parse(&raw).map_err(|e| format!("SINKMIRE_CONFIG_TOML: {e}"));
+            }
+        }
         let raw = std::fs::read_to_string(path).map_err(|e| format!("can't read {path}: {e}"))?;
         Config::parse(&raw).map_err(|e| format!("{path}: {e}"))
     }
@@ -211,6 +224,8 @@ impl Config {
             session_ttl_secs: 86_400,
             ip_flag_secs: 3600,
             allow_nets: vec![],
+            trusted_proxies: vec![],
+            health_path: String::new(),
             disable_tripwires: vec![],
             extra_tripwires: vec![],
             alerts: Alerts { kind: "none".into(), url: String::new(), telegram_chat_id: String::new(), min_interval_secs: 600, max_per_min: 20, server_label: String::new() },
@@ -267,6 +282,8 @@ impl Config {
                         "session_ttl_secs" => c.session_ttl_secs = v.i()?,
                         "ip_flag_secs" => c.ip_flag_secs = v.i()?,
                         "allow_ips" => c.allow_nets = v.strs()?.iter().map(|s| parse_cidr(s)).collect::<Result<_, _>>()?,
+                        "trusted_proxies" => c.trusted_proxies = v.strs()?.iter().map(|s| parse_cidr(s)).collect::<Result<_, _>>()?,
+                        "health_path" => c.health_path = v.s()?,
                         "disable_tripwires" => c.disable_tripwires = v.strs()?,
                         "extra_tripwires" => {
                             for item in v.strs()? {
@@ -340,6 +357,9 @@ impl Config {
         if c.token_prefix.is_empty() || c.token_prefix.len() > 12 || !c.token_prefix.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
             return Err("token_prefix must be 1-12 letters, digits, _ or -".into());
         }
+        if !c.health_path.is_empty() && (!c.health_path.starts_with('/') || c.health_path.len() < 12 || !c.health_path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b))) {
+            return Err("health_path must start with / and be at least 12 characters of letters, digits, - _ . (make it hard to guess)".into());
+        }
         if apps.is_empty() {
             return Err("no [[app]] entries configured".into());
         }
@@ -354,10 +374,18 @@ impl Config {
                 return Err(e("upstream can't include a path"));
             }
             let hp = if hostport.contains(':') { hostport.to_string() } else { format!("{hostport}:80") };
-            let upstream_addr = hp.to_socket_addrs().ok().and_then(|mut a| a.next()).ok_or_else(|| e("can't resolve upstream address"))?;
-            c.apps.push(App { name, listen, upstream: hostport.to_string(), upstream_addr, public_host, disable_tripwires: disabled });
+            let (h, p) = hp.rsplit_once(':').unwrap();
+            if h.is_empty() || p.parse::<u16>().is_err() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_[]:".contains(&b)) {
+                return Err(e("upstream must look like http://127.0.0.1:3000 or http://my-app:3000"));
+            }
+            c.apps.push(App { name, listen, upstream: hp, public_host, disable_tripwires: disabled });
         }
         Ok(c)
+    }
+
+    /// True for localhost and the configured `trusted_proxies`.
+    pub fn is_proxy(&self, ip: &IpAddr) -> bool {
+        ip.is_loopback() || self.trusted_proxies.iter().any(|n| cidr_contains(n, ip))
     }
 
     pub fn is_allowed_ip(&self, ip: &IpAddr) -> bool {
@@ -379,6 +407,10 @@ mod tests {
         assert!(c.extra_tripwires[0].prefix && !c.extra_tripwires[1].prefix);
         assert_eq!(c.alerts.url, "https://x/y#frag");
         assert_eq!(c.apps[0].upstream, "127.0.0.1:3000");
+        let d = Config::parse(&format!("{BASE}trusted_proxies = [\"172.16.0.0/12\"]\nhealth_path = \"/_hc-9f2c7a1b44\"\n[[app]]\nname = \"web\"\nlisten = \"0.0.0.0:8101\"\nupstream = \"http://my-app:3000\"\n")).unwrap();
+        assert_eq!(d.apps[0].upstream, "my-app:3000");
+        assert!(d.is_proxy(&"172.18.0.5".parse().unwrap()) && d.is_proxy(&"127.0.0.1".parse().unwrap()) && !d.is_proxy(&"8.8.8.8".parse().unwrap()));
+        assert!(Config::parse(&format!("{BASE}health_path = \"/hc\"\n")).unwrap_err().contains("health_path"));
     }
     #[test]
     fn rejects() {

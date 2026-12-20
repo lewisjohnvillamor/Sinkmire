@@ -1,0 +1,41 @@
+# Sinkmire in front of an app on Coolify (or any Traefik/Caddy-in-Docker setup).
+#
+#   Traefik (coolify-proxy)  ->  sinkmire:8101  ->  app:3000
+#
+# In Coolify: create a Docker Compose resource from this file, give the DOMAIN to
+# the `sinkmire` service (port 8101) and give the app no public domain.
+# Full walkthrough: docs/coolify.md
+services:
+  sinkmire:
+    image: ghcr.io/lewisjohnvillamor/sinkmire:latest   # or `build: <this repo>` until an image is published
+    restart: unless-stopped
+    environment:
+      SINKMIRE_CONFIG_TOML: |
+        mode = "observe"                 # start here; switch to "shadow" after a few quiet days
+        secret = "${SINKMIRE_SECRET}"     # 64 hex chars: openssl rand -hex 32
+        site_name = "Acme"
+        profile = "standard"
+        # Believe client-IP headers only from the proxy's Docker networks:
+        trusted_proxies = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+        # true only if the server's firewall accepts web traffic from Cloudflare alone
+        behind_cloudflare = false
+        lure_prefix = "/_ops"            # pick your own; avoid paths your app uses
+        token_prefix = "svc_live_"
+        [[app]]
+        name = "web"
+        listen = "0.0.0.0:8101"
+        upstream = "http://app:3000"     # the app's service name and port
+        public_host = "example.com"
+    volumes:
+      - sinkmire-data:/var/lib/sinkmire
+    depends_on:
+      - app
+
+  app:
+    image: your-app-image
+    restart: unless-stopped
+    expose:
+      - "3000"
+
+volumes:
+  sinkmire-data:

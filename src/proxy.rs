@@ -13,9 +13,9 @@ use crate::detect::{self, Decoy, Tripwires};
 use crate::state::{inc, Event, Permit, ShadowWrite, State};
 use crate::util::{ct_eq, hex, hmac, now, ts, unhex, Rng};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 const MAX_HEAD: usize = 128 * 1024;
@@ -25,6 +25,31 @@ pub struct AppCtx {
     pub trips: Tripwires,
     /// Security headers + session cookie name learned from the real app, so decoys look native
     pub mimic: RwLock<Mimic>,
+    /// Where the app was last found: (looked up at, addresses)
+    pub addrs: Mutex<(u64, Vec<SocketAddr>)>,
+}
+
+/// Connect to the real app. Its name is looked up at most every 5 seconds; if the
+/// known address stops answering (the app was redeployed and got a new container
+/// IP), it is looked up again straight away.
+fn connect(app: &AppCtx) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "can't resolve upstream address");
+    for fresh in [false, true] {
+        let addrs = {
+            let mut c = app.addrs.lock().unwrap();
+            if fresh || c.1.is_empty() || now() >= c.0 + 5 {
+                *c = (now(), app.app.upstream.to_socket_addrs().map(|a| a.collect()).unwrap_or_default());
+            }
+            c.1.clone()
+        };
+        for a in &addrs {
+            match TcpStream::connect_timeout(a, Duration::from_secs(5)) {
+                Ok(s) => return Ok(s),
+                Err(e) => last = e,
+            }
+        }
+    }
+    Err(last)
 }
 
 #[derive(Default, Clone)]
@@ -164,11 +189,11 @@ fn pump(from: &mut TcpStream, to: &mut TcpStream, mut limit: Option<u64>) -> u64
 }
 
 // ---------- who is this ----------
-/// The real client IP. Forwarding headers are only trusted when the direct
-/// peer is local (i.e. nginx on the same box).
+/// The real client IP. Forwarding headers are only believed when the direct peer
+/// is a proxy we trust: localhost (nginx on the same box) or `trusted_proxies`.
 fn client_ip(st: &State, peer: SocketAddr, h: &Head) -> IpAddr {
     let p = peer.ip();
-    if !p.is_loopback() {
+    if !st.cfg.is_proxy(&p) {
         return p;
     }
     if st.cfg.behind_cloudflare {
@@ -179,8 +204,8 @@ fn client_ip(st: &State, peer: SocketAddr, h: &Head) -> IpAddr {
     if let Ok(ip) = h.get(&st.cfg.ip_header).parse() {
         return ip;
     }
-    // nginx's $proxy_add_x_forwarded_for appends the peer: take the last hop
-    h.get("x-forwarded-for").rsplit(',').next().and_then(|l| l.trim().parse().ok()).unwrap_or(p)
+    // proxies append to X-Forwarded-For: take the last hop that isn't one of ours
+    h.get("x-forwarded-for").rsplit(',').filter_map(|l| l.trim().parse::<IpAddr>().ok()).find(|ip| !st.cfg.is_proxy(ip)).unwrap_or(p)
 }
 
 fn valid_pass(st: &State, h: &Head) -> bool {
@@ -200,7 +225,7 @@ pub fn sign_pass(secret: &str) -> String {
 
 /// Probe the real app's home page and remember what its responses look like.
 pub fn learn_mimic(st: &State, app: &AppCtx) {
-    let Ok(mut s) = TcpStream::connect_timeout(&app.app.upstream_addr, Duration::from_secs(5)) else { return };
+    let Ok(mut s) = connect(app) else { return };
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let host = if app.app.public_host.is_empty() { "localhost" } else { &app.app.public_host };
     if s.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
@@ -239,6 +264,9 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
     let Some((raw, leftover)) = read_head(&mut client) else { return };
     let Some(req) = parse_head(&raw) else { return simple(&mut client, 400, "Bad Request") };
+    if !st.cfg.health_path.is_empty() && req.line[1] == st.cfg.health_path {
+        return simple(&mut client, 200, "ok");
+    }
     inc(&st.stats.requests);
 
     // Message framing. Anything ambiguous is refused outright.
@@ -258,7 +286,9 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
 
     let shadow = st.cfg.mode == Mode::Shadow;
     let ip = client_ip(st, peer, &req);
-    let identified = !ip.is_loopback();
+    // If no header told us who the visitor is, all we have is the proxy's own address:
+    // never flag that, or one attacker would get every visitor's writes swallowed.
+    let identified = !st.cfg.is_proxy(&ip);
     let ua = req.get("user-agent").to_string();
     let method = req.line[0].as_str();
     let is_write = matches!(method, "POST" | "PUT" | "PATCH" | "DELETE");
@@ -551,7 +581,7 @@ fn shadow_write(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, si
 fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Body) {
     inc(&st.stats.forwarded);
     let timeout = Duration::from_secs(st.cfg.upstream_timeout_secs);
-    let mut up = match TcpStream::connect_timeout(&app.app.upstream_addr, Duration::from_secs(5)) {
+    let mut up = match connect(app) {
         Ok(s) => s,
         Err(e) => {
             inc(&st.stats.upstream_errors);

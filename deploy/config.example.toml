@@ -37,6 +37,12 @@ ip_header = "x-real-ip"
 # Leave false when you installed with --cloudflare (nginx already restores the real IP).
 behind_cloudflare = false
 
+# Reverse proxies other than localhost whose client-IP headers are believed.
+# Needed when the proxy runs in Docker (Coolify/Traefik): list its network range(s).
+# trusted_proxies = ["172.16.0.0/12", "10.0.0.0/8"]
+# A hard-to-guess path that answers "ok" on the app port, for a proxy's health check.
+# health_path = "/_hc-6b1f0c93a7e2"
+
 # Requests from these IPs/CIDRs skip every check (uptime monitors, office IP, your scanners)
 allow_ips = []
 

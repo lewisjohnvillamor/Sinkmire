@@ -34,6 +34,9 @@ USAGE: sinkmire <command> [-c /etc/sinkmire/config.toml]
   nginx        print nginx upstream blocks (with fail-open backup) for each app
   sign         print an X-Sinkmire-Pass header (valid 5 min) so your own bots/CI skip checks
   gen-secret   print a random secret for `secret` / `pass_secret`
+  health       exit 0 if a running sinkmire answers (for container health checks)
+
+In a container, the whole config can be passed in the SINKMIRE_CONFIG_TOML variable.
   --version";
 
 fn main() {
@@ -74,6 +77,15 @@ fn main() {
                 say!("upstream sinkmire_{} {{\n    server {} max_fails=1 fail_timeout=5s;\n    server {} backup;  # fail-open: straight to the app if Sinkmire is down\n}}\n", a.name, a.listen, a.upstream);
             }
         }
+        "health" => {
+            let c = load();
+            let ok = c.admin_listen.parse().ok().and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).ok()).map(|mut s| {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut out = String::new();
+                s.write_all(b"GET /healthz HTTP/1.0\r\n\r\n").is_ok() && s.read_to_string(&mut out).is_ok() && out.ends_with("ok")
+            }).unwrap_or(false);
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         "run" => run(load()),
         _ => {
             say!("{HELP}");
@@ -101,7 +113,7 @@ fn run(cfg: Config) {
     let mut apps = Vec::new();
     for a in &cfg.apps {
         let trips = detect::Tripwires::build(&cfg, &a.disable_tripwires).unwrap_or_else(|e| die(&e));
-        apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default() }));
+        apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default(), addrs: Default::default() }));
     }
     eprintln!("sinkmire {} starting in {} mode, profile {}", env!("CARGO_PKG_VERSION"), if cfg.mode == config::Mode::Shadow { "shadow" } else { "observe" }, cfg.profile);
     let admin_addr = cfg.admin_listen.clone();
@@ -155,11 +167,9 @@ fn run(cfg: Config) {
 
     let listener = TcpListener::bind(&admin_addr).unwrap_or_else(|e| die(&format!("can't listen on admin {admin_addr}: {e}")));
     eprintln!("  admin: http://{admin_addr}/stats");
-    for conn in listener.incoming() {
-        if let Ok(mut s) = conn {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-            admin(&st, &mut s);
-        }
+    for mut s in listener.incoming().flatten() {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        admin(&st, &mut s);
     }
 }
 

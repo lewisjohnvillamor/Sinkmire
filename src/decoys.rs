@@ -418,7 +418,7 @@ fn actuator(c: &Ctx) -> Out {
 
 fn sql(c: &Ctx) -> Out {
     let mut r = c.rng(8);
-    let mut s = format!("-- PostgreSQL database dump\n-- Dumped from database version 15.6\n\nSET statement_timeout = 0;\n\nCREATE TABLE public.staff (\n    id integer NOT NULL,\n    name text,\n    email text,\n    password_hash text,\n    role text\n);\n\nCOPY public.staff (id, name, email, password_hash, role) FROM stdin;\n");
+    let mut s = String::from("-- PostgreSQL database dump\n-- Dumped from database version 15.6\n\nSET statement_timeout = 0;\n\nCREATE TABLE public.staff (\n    id integer NOT NULL,\n    name text,\n    email text,\n    password_hash text,\n    role text\n);\n\nCOPY public.staff (id, name, email, password_hash, role) FROM stdin;\n");
     for i in 0..40 {
         let (n, e) = c.person(&mut r);
         let hash = format!("$2b$12${}", c.word(&mut r, 53));

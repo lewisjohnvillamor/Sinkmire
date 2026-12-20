@@ -1,0 +1,32 @@
+# OPTIONAL fail-open for Traefik: if Sinkmire stops answering its health check,
+# Traefik sends traffic straight to the app.
+#
+# Coolify: Servers > your server > Proxy > Dynamic Configurations > add this file.
+# Then REMOVE the domain from the sinkmire service in Coolify, so this router is
+# the only one for the hostname. Set the same health_path in Sinkmire's config.
+http:
+  routers:
+    web-sinkmire:
+      rule: Host(`example.com`)
+      entryPoints:
+        - https
+      tls:
+        certResolver: letsencrypt
+      service: web-failover
+  services:
+    web-failover:
+      failover:
+        service: web-via-sinkmire
+        fallback: web-direct
+    web-via-sinkmire:
+      loadBalancer:
+        healthCheck:
+          path: /_hc-CHANGE-ME-to-something-random
+          interval: 5s
+          timeout: 2s
+        servers:
+          - url: http://sinkmire:8101
+    web-direct:
+      loadBalancer:
+        servers:
+          - url: http://app:3000

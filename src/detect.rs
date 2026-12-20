@@ -245,8 +245,8 @@ fn sqli(t: &str) -> bool {
             let j = opt(b, ws(b, j), b'\'');
             if let Some(j) = digits(b, j) {
                 let j = ws(b, opt(b, j, b'\''));
-                if b.get(j) == Some(&b'=') {
-                    if digits(b, opt(b, ws(b, j + 1), b'\'')).is_some() { return true }
+                if b.get(j) == Some(&b'=') && digits(b, opt(b, ws(b, j + 1), b'\'')).is_some() {
+                    return true;
                 }
             }
         }
