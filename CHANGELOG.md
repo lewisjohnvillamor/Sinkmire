@@ -2,6 +2,25 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.12.0 — 2026-12-22
+
+Detection that holds up on attacks it wasn't written for, and connection reuse. Measured on public payload lists, on a half never looked at: attack payloads noticed 54% → 92%, harmless technical text wrongly acted on 0.2% → 0.1% ([docs/accuracy.md](docs/accuracy.md)).
+
+### Changed
+- **New signature engine** (`src/sigs.rs`). Requests are taken apart into values, disguises are undone (nested percent-encoding, `\u0027`, HTML entities, overlong UTF-8, SQL comments, shell quoting, base64), and rules match structure: a SQL tokenizer instead of a list of strings, tags that run code, separators followed by commands.
+- **Payloads in JSON count fully.** They were only ever look-alikes, whatever they contained; now prose around the payload decides, in JSON and forms alike.
+- **Connections to the app are reused** for `GET` and `HEAD` (`upstream_keepalive`, default 16, 0 turns it off): about 50% more requests per second in the benchmark, a third less CPU in both Sinkmire and the app. Writes, uploads, WebSockets and NTLM/Kerberos logins still get a connection of their own, so nothing is ever sent twice.
+- Response head and body go out together; about ten fewer system calls per request.
+
+### Added
+- **Path scans are recognised by behaviour:** 25 missing pages within a minute with almost nothing found, whatever the names.
+- Any hidden file, and config, log, key and database file types, count as guessed paths when the app doesn't have them.
+- LDAP injection, server-side includes, PHP/Node code injection, script uploads, Oracle/MSSQL/PostgreSQL function abuse, unquoted NoSQL operators; payloads in cookies, `Referer` and custom headers.
+- `tests/accuracy/external.py`: scores detection on OWASP CRS, SecLists, MDN and other public data.
+
+### Fixed
+- The accuracy documentation quoted 99%, measured on the set the rules were tuned on. It now leads with the independent number.
+
 ## 0.11.0 — 2026-12-22
 
 Accuracy: measured on realistic normal and attack traffic ([docs/accuracy.md](docs/accuracy.md)). False alarms 11 of 57 normal clients → 0; attack requests noticed 54% → 99%.

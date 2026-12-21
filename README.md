@@ -185,7 +185,7 @@ Each flagged client becomes an indicator with why it was flagged and what drove 
 
 ## Accuracy
 
-On realistic traffic (57 normal clients including searches that look like attacks, webhooks, bots and monitors; 28 attackers using 130 known techniques and evasions): **no false alarms, 99% of attack requests noticed**. Look-alikes in ordinary text pass through untouched unless a client repeats them, and guessed paths only count when your app doesn't have them. Method and numbers: [docs/accuracy.md](docs/accuracy.md).
+Measured on public data nobody wrote with Sinkmire in mind (SecLists payloads, MDN, shell examples, books), on a half never looked at while writing the rules: **92% of 1,834 attack payloads noticed from a single request, 5 of 7,508 harmless texts wrongly acted on**. An attacker rarely sends just one. Look-alikes in ordinary text pass through untouched unless a client repeats them, and guessed paths only count when your app doesn't have them. Method, limits and a script to repeat it: [docs/accuracy.md](docs/accuracy.md).
 
 ## Believability
 
