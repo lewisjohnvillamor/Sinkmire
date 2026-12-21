@@ -2,6 +2,18 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.9.1 — 2026-12-21
+
+Faster and lighter: measured, profiled and fixed. See [docs/performance.md](docs/performance.md).
+
+### Changed
+- **Worker threads are reused** instead of one new thread per connection: forwarding costs about half the CPU (0.14 → 0.08 ms per request) and throughput at 100 connections rose by about 50%. Idle workers exit after 10 s, so memory comes back after a burst or an attack.
+- **Hashing without allocation:** SHA-256 and HMAC hash in place and keep the secret's key state, and a client's canary keys are made once and remembered. A decoy response costs about 45% less CPU (0.44 → 0.24 ms).
+- Decoys no longer copy the learned style on every response.
+
+### Fixed
+- After heavy load, decoys kept waiting as long as the app had taken under that load (up to 250 ms) until fresh requests came in. Sinkmire now follows the app's normal speed (it takes faster answers quickly and slower ones slowly), and a decoy waits at most 50 ms.
+
 ## 0.9.0 — 2026-12-21
 
 Harder to fingerprint: a review of what a careful scanner or AI agent could compare, and a fix for each.

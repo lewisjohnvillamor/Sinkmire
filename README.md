@@ -134,6 +134,9 @@ What still gives it away: data "saved" by a swallowed write never shows up on a 
 
 ## Toughness (wasting bots' time, not yours)
 
+Measured numbers (throughput, memory, slowloris and bot-swarm tests) are in [docs/performance.md](docs/performance.md).
+
+
 <p align="center"><img src="docs/img/profiles.svg" alt="Tokens per fake API page by profile: light about 1,400, standard 3,400, heavy 11,300, max 28,300." width="100%"></p>
 
 Pick a profile by server size. The installer chooses one from the server's RAM and CPU count; override with `--profile` or in the config.

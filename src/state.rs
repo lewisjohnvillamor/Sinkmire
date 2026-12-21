@@ -150,6 +150,8 @@ pub struct State {
     pub flagged_ips: Mutex<HashMap<String, u64>>,
     /// first 4 bytes of a session id -> ip that was handed canaries
     canary_origin: Mutex<HashMap<[u8; 4], String>>,
+    /// Keys already made for a client (making them costs a few dozen HMACs).
+    pub minted: Mutex<HashMap<[u8; 4], crate::canary::Minted>>,
     pub stats: Stats,
     pub shadow: Mutex<VecDeque<ShadowWrite>>,
     alert_tx: SyncSender<Event>,
@@ -183,6 +185,7 @@ impl State {
             sessions: Mutex::new(HashMap::new()),
             flagged_ips: Mutex::new(HashMap::new()),
             canary_origin: Mutex::new(HashMap::new()),
+            minted: Mutex::new(HashMap::new()),
             stats: Stats::default(),
             shadow: Mutex::new(VecDeque::new()),
             alert_tx,

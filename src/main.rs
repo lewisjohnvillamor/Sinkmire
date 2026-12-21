@@ -6,6 +6,7 @@ mod config;
 mod decoys;
 mod detect;
 mod proxy;
+mod pool;
 mod state;
 mod style;
 mod util;
@@ -156,6 +157,7 @@ fn run(cfg: Config) {
         let listener = TcpListener::bind(app.app.listen).unwrap_or_else(|e| die(&format!("can't listen on {}: {e}", app.app.listen)));
         eprintln!("  app `{}`: {} -> {}", app.app.name, app.app.listen, app.app.upstream);
         let st = st.clone();
+        let workers = Arc::new(pool::Pool::default());
         spawn("accept", move || {
             for conn in listener.incoming() {
                 let Ok(stream) = conn else { continue };
@@ -170,10 +172,10 @@ fn run(cfg: Config) {
                     Err(_) => continue,
                 };
                 let (st2, app2) = (st.clone(), app.clone());
-                let r = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                let r = workers.run(Box::new(move || {
                     let _permit = permit;
                     proxy::handle(&st2, &app2, stream, peer);
-                });
+                }));
                 if r.is_err() {
                     state::inc(&st.stats.conns_refused);
                 }
