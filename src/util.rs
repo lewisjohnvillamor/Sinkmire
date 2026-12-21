@@ -366,7 +366,7 @@ pub fn http_date(secs: u64) -> String {
 }
 
 // ---------- JSON writer ----------
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum J {
     Null,
     B(bool),
@@ -376,6 +376,143 @@ pub enum J {
     Raw(String),
     A(Vec<J>),
     O(Vec<(String, J)>),
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+    depth: u32,
+}
+
+impl Parser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        self.ws();
+        if self.b.get(self.i) == Some(&c) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn value(&mut self) -> Option<J> {
+        self.ws();
+        self.depth += 1;
+        if self.depth > 64 {
+            return None;
+        }
+        let v = match *self.b.get(self.i)? {
+            b'{' => {
+                self.i += 1;
+                let mut kv = Vec::new();
+                if !self.eat(b'}') {
+                    loop {
+                        self.ws();
+                        let k = self.string()?;
+                        if !self.eat(b':') {
+                            return None;
+                        }
+                        kv.push((k, self.value()?));
+                        if self.eat(b',') {
+                            continue;
+                        }
+                        if self.eat(b'}') {
+                            break;
+                        }
+                        return None;
+                    }
+                }
+                J::O(kv)
+            }
+            b'[' => {
+                self.i += 1;
+                let mut a = Vec::new();
+                if !self.eat(b']') {
+                    loop {
+                        a.push(self.value()?);
+                        if self.eat(b',') {
+                            continue;
+                        }
+                        if self.eat(b']') {
+                            break;
+                        }
+                        return None;
+                    }
+                }
+                J::A(a)
+            }
+            b'"' => J::S(self.string()?),
+            b't' if self.b[self.i..].starts_with(b"true") => {
+                self.i += 4;
+                J::B(true)
+            }
+            b'f' if self.b[self.i..].starts_with(b"false") => {
+                self.i += 5;
+                J::B(false)
+            }
+            b'n' if self.b[self.i..].starts_with(b"null") => {
+                self.i += 4;
+                J::Null
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.i;
+                while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    self.i += 1;
+                }
+                let t = std::str::from_utf8(&self.b[start..self.i]).ok()?;
+                match t.parse::<i64>() {
+                    Ok(n) => J::N(n),
+                    Err(_) => {
+                        t.parse::<f64>().ok()?;
+                        J::Raw(t.to_string())
+                    }
+                }
+            }
+            _ => return None,
+        };
+        self.depth -= 1;
+        Some(v)
+    }
+    fn string(&mut self) -> Option<String> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        self.i += 1;
+        let mut out = Vec::new();
+        loop {
+            let c = *self.b.get(self.i)?;
+            self.i += 1;
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let e = *self.b.get(self.i)?;
+                    self.i += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'r' => out.push(b'\r'),
+                        b'b' => out.push(8),
+                        b'f' => out.push(12),
+                        b'u' => {
+                            let h = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
+                            self.i += 4;
+                            let cp = u32::from_str_radix(h, 16).ok()?;
+                            let ch = char::from_u32(cp).unwrap_or('\u{fffd}');
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        other => out.push(other),
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        String::from_utf8(out).ok()
+    }
 }
 
 macro_rules! jfrom {
@@ -410,6 +547,45 @@ pub fn json_esc(s: &str, out: &mut String) {
 }
 
 impl J {
+    /// Parse JSON (numbers that aren't integers are kept as written). Depth and
+    /// size are bounded; anything malformed is None.
+    pub fn parse(src: &str) -> Option<J> {
+        if src.len() > 1024 * 1024 {
+            return None;
+        }
+        let mut p = Parser { b: src.as_bytes(), i: 0, depth: 0 };
+        let v = p.value()?;
+        p.ws();
+        (p.i == p.b.len()).then_some(v)
+    }
+
+    pub fn get(&self, key: &str) -> Option<&J> {
+        match self {
+            J::O(kv) => kv.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// Set (or add) a key of an object.
+    pub fn set(&mut self, key: &str, v: J) {
+        if let J::O(kv) = self {
+            match kv.iter_mut().find(|(k, _)| k == key) {
+                Some(slot) => slot.1 = v,
+                None => kv.push((key.to_string(), v)),
+            }
+        }
+    }
+
+    /// The value as text: strings as they are, numbers in decimal.
+    pub fn text(&self) -> Option<String> {
+        match self {
+            J::S(s) => Some(s.clone()),
+            J::N(n) => Some(n.to_string()),
+            J::Raw(r) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
     pub fn dump(&self) -> String {
         let mut s = String::new();
         self.write(&mut s, None, 0);
@@ -536,6 +712,31 @@ mod tests {
         let b = hmac(b"key-two", &[b"x"]);
         assert_ne!(a, b);
         assert_eq!(hmac(b"key-one", &[b"x"]), a);
+    }
+
+    #[test]
+    fn json_parser_survives_garbage() {
+        let mut r = Rng::jitter();
+        let pieces = ["{", "}", "[", "]", "\"", "\\", ":", ",", "1", "-", "e", "true", "nul", "\\u12", "a", " ", "\u{e9}"];
+        for _ in 0..20_000 {
+            let n = r.range(0, 40) as usize;
+            let s: String = (0..n).map(|_| pieces[r.range(0, pieces.len() as u64) as usize]).collect();
+            if let Some(j) = J::parse(&s) {
+                assert!(J::parse(&j.dump()).is_some(), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let src = r#"{"id": 42, "name": "Mug \"big\"", "tags": ["a", "b"], "price": 9.5, "ok": true, "none": null, "u": "\u00e9"}"#;
+        let j = J::parse(src).unwrap();
+        assert_eq!(j.get("id"), Some(&J::N(42)));
+        assert_eq!(j.get("u").and_then(J::text).as_deref(), Some("é"));
+        assert_eq!(J::parse(&j.dump()).unwrap().dump(), j.dump());
+        assert!(J::parse("{\"a\":}").is_none());
+        assert!(J::parse(&"[".repeat(100)).is_none());
+        assert!(J::parse("[1,2] x").is_none());
     }
 
     #[test]

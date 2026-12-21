@@ -2,6 +2,21 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.10.0 — 2026-12-21
+
+Five things no other honeypot combines. Off-by-default where they need setup; zero third-party libraries still.
+
+### Added
+- **`sinkmire audit`** plays a careful attacker against your own install and lists every difference between decoys and your real app (404 page, file headers, ETag format, `Range`, cache revalidation, timing, made-up file names, writes before and after taking bait, `.git`, fake keys, a consistent world with `--write`, anything naming the tool), with a believability score. `--json` and `--strict` for CI. Its requests are signed with the install secret and come from 192.0.2.x: logged, never alerted on, never shared or exported, never written to the app.
+- **A consistent world per attacker:** what a flagged client "creates" through a swallowed write appears in its own later reads (the item by id, list endpoints with counts updated) and can be changed or deleted; nobody else sees it. In memory, bounded.
+- **AI agent identification:** each client gets a verdict (`ai-agent`, `script`, `ai-crawler`, `person`) with confidence, evidence and often the model's name, from its HTTP library, request rhythm, how soon it uses planted keys, MCP/SDK headers, and a harmless lure in the fake API docs and MCP server asking automated clients to name their run and model (header names differ per install). An `agent` event is raised when an AI agent is identified.
+- **Fleet** (`[fleet]`): your installs ask each other about key-shaped values they don't recognise, so a key taken from one server and used on another is traced to who took it, and share flagged addresses. Direct, over a private network, encrypted and authenticated with a shared key, replay-protected. Canary secrets never leave their install; real users' tokens are never sent.
+- **Threat-intel export:** `/export/stix` (STIX 2.1 bundle) and `/export/misp` (MISP event) on the admin address.
+
+### Changed
+- The fake MCP server's version is per install (was the same everywhere).
+- Headers starting `X-Sinkmire-` are never passed to the app.
+
 ## 0.9.1 — 2026-12-21
 
 Faster and lighter: measured, profiled and fixed. See [docs/performance.md](docs/performance.md).

@@ -9,6 +9,11 @@ use std::sync::{Arc, Mutex};
 
 /// Key used for IP-level flags. IPv6 clients are grouped by /64 so an attacker
 /// can't escape a flag by hopping addresses inside their own prefix.
+/// Addresses `sinkmire audit` uses for its test clients (TEST-NET-1, never a real client).
+pub fn is_audit_ip(ip: &IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if v.octets()[..3] == [192, 0, 2])
+}
+
 pub fn ip_key(ip: &IpAddr) -> String {
     match ip {
         IpAddr::V4(v) => v.to_string(),
@@ -32,6 +37,7 @@ pub struct Session {
     pub shadow_writes: u32,
     pub canaries_served: u32,
     pub recent: VecDeque<String>,
+    pub agent: crate::agent::Track,
 }
 
 impl Session {
@@ -42,6 +48,7 @@ impl Session {
             "flagged" => self.flagged, "flag_reason" => &self.flag_reason, "hits" => self.hits,
             "shadow_writes" => self.shadow_writes, "canaries_served" => self.canaries_served,
             "recent" => self.recent.iter().map(J::from).collect::<Vec<J>>(),
+            "agent" => self.agent.verdict().json(),
         }
     }
 }
@@ -152,6 +159,10 @@ pub struct State {
     canary_origin: Mutex<HashMap<[u8; 4], String>>,
     /// Keys already made for a client (making them costs a few dozen HMACs).
     pub minted: Mutex<HashMap<[u8; 4], crate::canary::Minted>>,
+    /// each flagged client's private copy of the data it "wrote"
+    pub worlds: crate::overlay::Worlds,
+    /// newly flagged addresses for the fleet to pass on (when configured)
+    pub fleet_tx: Mutex<Option<SyncSender<(String, String)>>>,
     pub stats: Stats,
     pub shadow: Mutex<VecDeque<ShadowWrite>>,
     alert_tx: SyncSender<Event>,
@@ -186,6 +197,8 @@ impl State {
             flagged_ips: Mutex::new(HashMap::new()),
             canary_origin: Mutex::new(HashMap::new()),
             minted: Mutex::new(HashMap::new()),
+            worlds: Default::default(),
+            fleet_tx: Mutex::new(None),
             stats: Stats::default(),
             shadow: Mutex::new(VecDeque::new()),
             alert_tx,
@@ -240,6 +253,7 @@ impl State {
             shadow_writes: 0,
             canaries_served: 0,
             recent: VecDeque::new(),
+            agent: Default::default(),
         });
     }
 
@@ -286,8 +300,22 @@ impl State {
         }
         if newly {
             inc(&self.stats.flagged);
+            // tell the rest of the fleet, but never about audit test addresses
+            if !is_audit_ip(ip) {
+                if let Some(tx) = self.fleet_tx.lock().unwrap().as_ref() {
+                    let _ = tx.try_send((ip_key(ip), self.sessions.lock().unwrap().get(sid).map(|s| s.flag_reason.clone()).unwrap_or_default()));
+                }
+            }
         }
         newly
+    }
+
+    /// Flag an address key (from a fleet peer) for the usual flag time.
+    pub fn flag_ip_key(&self, key: &str) {
+        let mut ips = self.flagged_ips.lock().unwrap();
+        if ips.len() < MAX_FLAGGED_IPS || ips.contains_key(key) {
+            ips.insert(key.to_string(), now() + self.cfg.ip_flag_secs);
+        }
     }
 
     pub fn note_canary(&self, sid4: [u8; 4], ip: &IpAddr) {
@@ -340,6 +368,8 @@ impl State {
     }
 
     pub fn emit(&self, ev: Event, alert: bool) {
+        // `sinkmire audit` test clients are logged, never alerted on
+        let alert = alert && !ev.ip.starts_with("192.0.2.");
         let line = ev.json().dump();
         if self.log_allowed(line.len() as u64 + 1) {
             let _ = writeln!(std::io::stdout(), "{line}"); // never panic if stdout goes away

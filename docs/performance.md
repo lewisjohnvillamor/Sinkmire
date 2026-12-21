@@ -1,6 +1,6 @@
 # Performance
 
-Measured on a 2-vCPU, 8 GB cloud VM, with the load generator (`ab`), an Express 4 app and Sinkmire 0.9.1 (static musl build, `profile = "standard"`) all on the same machine, so absolute numbers are lower than on a dedicated server. Every connection is new (`ab` without keep-alive), which is how nginx talks to Sinkmire by default.
+Measured on a 2-vCPU, 8 GB cloud VM, with the load generator (`ab`), an Express 4 app and Sinkmire 0.10.0 (static musl build, about 1.2 MB, `profile = "standard"`) all on the same machine, so absolute numbers are lower than on a dedicated server. Every connection is new (`ab` without keep-alive), which is how nginx talks to Sinkmire by default.
 
 | | Requests/s | p50 | p99 | Sinkmire CPU per request |
 |---|---:|---:|---:|---:|
