@@ -85,6 +85,7 @@ fn mixed(secret: &[u8], core: &[u8; 10]) -> String {
     b32(&masked(secret, core)).chars().enumerate().map(|(i, ch)| if bits[i] & 1 == 0 { ch.to_ascii_lowercase() } else { ch }).collect()
 }
 
+#[derive(Clone)]
 pub struct Minted {
     pub aws_key_id: String,
     pub aws_secret: String,

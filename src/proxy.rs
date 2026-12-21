@@ -579,7 +579,7 @@ fn not_found(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, raw_p
 fn pace(app: &AppCtx) {
     let lat = app.lat_us.load(Relaxed);
     if lat > 0 {
-        let us = (lat * Rng::jitter().range(70, 131) / 100).min(250_000);
+        let us = (lat * Rng::jitter().range(70, 131) / 100).min(50_000);
         std::thread::sleep(Duration::from_micros(us));
     }
 }
@@ -735,7 +735,16 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         let login_ok = method == "POST" && canary::find_kind(secret, &body_text, &st.cfg.token_prefix, Some(canary::KIND_PASSWORD)).is_some();
         let install = hmac(st.cfg.secret.as_bytes(), &[b"install"]);
         let has_session = req.get("cookie").contains(&format!("{}={session}", decoys::admin_cookie(&install)));
-        let mut keys = canary::mint_all(st.cfg.secret.as_bytes(), sid4, &st.cfg.token_prefix);
+        let cached = st.minted.lock().unwrap().get(&sid4).cloned();
+        let mut keys = cached.unwrap_or_else(|| {
+            let k = canary::mint_all(st.cfg.secret.as_bytes(), sid4, &st.cfg.token_prefix);
+            let mut m = st.minted.lock().unwrap();
+            if m.len() >= 4096 {
+                m.clear();
+            }
+            m.insert(sid4, k.clone());
+            k
+        });
         let real_canary = !st.cfg.canary_aws_key_id.is_empty();
         if real_canary {
             keys.aws_key_id = st.cfg.canary_aws_key_id.clone();
@@ -907,9 +916,17 @@ fn chunked_done(tail: &[u8]) -> bool {
 /// Content type and headers for a decoy, written the way the app writes its own:
 /// files like its static files, everything else like its pages.
 fn decoy_headers(st: &State, app: &AppCtx, out: &Out, path: &str) -> (String, Vec<(String, String)>) {
-    let mimic = app.mimic.read().unwrap().clone();
+    let mimic = app.mimic.read().unwrap();
     let file = out.file && out.status == 200;
-    let style = if file { mimic.file.clone().unwrap_or_else(|| Style::file_from_page(&mimic.page)) } else { mimic.page.clone() };
+    let fallback;
+    let style = match (file, &mimic.file) {
+        (true, Some(f)) => f,
+        (true, None) => {
+            fallback = Style::file_from_page(&mimic.page);
+            &fallback
+        }
+        _ => &mimic.page,
+    };
     // The "modified" time is fixed per file and install (derived from the secret), and always in the past.
     let h = hmac(st.cfg.secret.as_bytes(), &[b"mtime", path.as_bytes()]);
     let mtime = 1_700_000_000 + u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64 % 80_000_000;
@@ -1275,10 +1292,13 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, tim
         };
         let status: u16 = h.line[1].parse().unwrap_or(0);
         if let (Some((t0, lat)), true) = (timing, (200..500).contains(&status)) {
-            // moving average of how long the app takes to start answering a GET
+            // How long the app takes when it isn't busy: follows faster answers
+            // quickly and slower ones slowly, so a burst of load (or of slow
+            // requests) doesn't leave decoys waiting long after it has passed.
             let sample = (t0.elapsed().as_micros() as u64).min(2_000_000);
             let old = lat.load(Relaxed);
-            lat.store(if old == 0 { sample } else { (old * 7 + sample) / 8 }, Relaxed);
+            let new = if old == 0 { sample } else if sample < old { (old * 3 + sample) / 4 } else { (old * 63 + sample) / 64 };
+            lat.store(new, Relaxed);
         }
         if status == 101 {
             let _ = up.set_read_timeout(Some(Duration::from_secs(3600)));
