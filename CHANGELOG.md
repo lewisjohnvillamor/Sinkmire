@@ -2,6 +2,23 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.11.0 — 2026-12-22
+
+Accuracy: measured on realistic normal and attack traffic ([docs/accuracy.md](docs/accuracy.md)). False alarms 11 of 57 normal clients → 0; attack requests noticed 54% → 99%.
+
+### Changed
+- **Two kinds of signature.** Unambiguous attacks act at once. Look-alikes that also turn up in ordinary text (a search for "<script> tag", SQL words in a JSON body, one `../`) pass through untouched; a second one from the same client flags it. Before, any match blocked the request and flagged the client, which broke real searches, an editor saving an article about SQL, and a webhook containing `../`.
+- **Guessed paths flag only when the app doesn't have them:** `/server-status`, `.DS_Store`, `web.config`, `.htaccess`, `.svn`, `docker-compose.yml`, backup archives, `*.bak`, SSH keys, router/VPN/appliance admin paths, `/phpmyadmin`, `/admin`... count when the app answers 403/404. An app with a real `/admin` is unaffected.
+- `python-httpx` is no longer taken for the `httpx` scanner.
+- AI-agent verdicts: browsers that fire requests in bursts or pause to read are no longer called scripts or agents; rate-limited tools are recognised by their steady beat; search engines, link previews and monitors are named `known-bot`; ChatGPT-User and similar are `ai-assistant` unless they act on bait.
+
+### Added
+- Detection of NoSQL operators, prototype pollution, CRLF injection, XXE, Java/PHP/.NET deserialization, Struts OGNL, Spring4Shell, ThinkPHP, PHP stream wrappers, encoded metadata-SSRF forms (decimal, hex, IPv6, `gopher://`, `file://`), error-based SQL injection, nested Log4Shell lookups, `${IFS}` and newline command injection, Jinja internals; Log4Shell and Shellshock in headers; the Next.js `x-middleware-subrequest` bypass. Missing scanner names (`Fuzz Faster U Fool`, commix, XSStrike, dalfox).
+- `tests/accuracy/`: the traffic sets and scorer.
+
+### Fixed
+- Text with multi-byte characters at a cut point could crash a connection thread in the new tag and template checks (found by fuzzing before release).
+
 ## 0.10.0 — 2026-12-21
 
 Five things no other honeypot combines. Off-by-default where they need setup; zero third-party libraries still.

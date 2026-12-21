@@ -870,8 +870,34 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
 
     // 3. attack signatures
     if st.cfg.signatures {
-        let target = format!("{}?{}\n{}", detect::percent_decode(raw_path), detect::percent_decode(query), body_text);
-        if let Some(sig) = detect::signature(&target, &ua) {
+        let target = format!("{}?{}", detect::percent_decode(raw_path), detect::percent_decode(query));
+        let form = req.get("content-type").contains("x-www-form-urlencoded");
+        let body_dec = if form { detect::percent_decode(&body_text.replace('+', " ")) } else { body_text.clone() };
+        let hit = detect::classify(&target, &body_dec, form, &ua)
+            .or_else(|| detect::header_signature(&req.headers).map(|n| (n, detect::Tier::Strong)));
+        // A look-alike (a search for "<script> tag", an article about SQL) goes
+        // through untouched; only a second one from the same client counts.
+        let hit = match hit {
+            Some((sig, detect::Tier::Weak)) => {
+                let n = if identified {
+                    st.sessions.lock().unwrap().get_mut(&sid).map(|s| {
+                        s.suspicion = s.suspicion.saturating_add(1);
+                        s.suspicion
+                    }).unwrap_or(1)
+                } else {
+                    1
+                };
+                if n >= 2 {
+                    Some(sig)
+                } else {
+                    st.emit(mk("signature", "suspect", format!("signature={sig} (look-alike: passed through; a second one flags)")), false);
+                    None
+                }
+            }
+            Some((sig, detect::Tier::Strong)) => Some(sig),
+            None => None,
+        };
+        if let Some(sig) = hit {
             inc(&st.stats.signature_hits);
             let newly = identified && st.record_hit(&sid, &ip, format!("signature {sig}"), true);
             // a scanner User-Agent alone is not an exploit attempt: flag, but let it through
@@ -942,7 +968,25 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         }
     }
 
+    // 5. a guessed path: flag only if the app doesn't have it
+    let probe = if identified && matches!(method, "GET" | "HEAD") { detect::probe(raw_path) } else { None };
+    LAST_STATUS.with(|c| c.set(0));
     forward(st, app, client, &req, body, None);
+    if let Some(tier) = probe {
+        let status = LAST_STATUS.with(|c| c.get());
+        if matches!(status, 403 | 404) {
+            let n = st.sessions.lock().unwrap().get_mut(&sid).map(|s| {
+                s.suspicion = s.suspicion.saturating_add(if tier == detect::Tier::Strong { 2 } else { 1 });
+                s.suspicion
+            }).unwrap_or(0);
+            if n >= 2 {
+                let newly = st.record_hit(&sid, &ip, format!("probe {}", raw_path.chars().take(80).collect::<String>()), true);
+                st.emit(mk("probe", "flagged", format!("asked for {raw_path}, which the app doesn't have ({status})")), newly);
+            } else {
+                st.emit(mk("probe", "suspect", format!("asked for {raw_path} ({status}); a second guess flags")), false);
+            }
+        }
+    }
 }
 
 /// Public hostname to show inside decoys. nginx sends Host=sinkmire_<app> unless the
@@ -1432,6 +1476,11 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
     }
 }
 
+thread_local! {
+    /// The app's status for the request this thread forwarded last (0: none).
+    static LAST_STATUS: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
 /// Relay the app's response verbatim. The head is only read to learn where the
 /// message ends, so we can hang up promptly even if the app keeps its side open.
 fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, timing: Option<(Instant, &AtomicU64)>, mut cap: Option<&mut Option<Learned>>) {
@@ -1454,6 +1503,9 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, tim
             return;
         };
         let status: u16 = h.line[1].parse().unwrap_or(0);
+        if status >= 200 {
+            LAST_STATUS.with(|c| c.set(status));
+        }
         if let (Some((t0, lat)), true) = (timing, (200..500).contains(&status)) {
             // How long the app takes when it isn't busy: follows faster answers
             // quickly and slower ones slowly, so a burst of load (or of slow
