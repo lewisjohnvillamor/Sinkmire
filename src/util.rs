@@ -98,11 +98,10 @@ impl Sha256 {
             compress(&mut self.h, &block);
             self.fill = 0;
         }
-        let mut blocks = data.chunks_exact(64);
-        for b in &mut blocks {
-            compress(&mut self.h, b.try_into().unwrap());
+        let (blocks, rest) = data.as_chunks::<64>();
+        for b in blocks {
+            compress(&mut self.h, b);
         }
-        let rest = blocks.remainder();
         self.buf[..rest.len()].copy_from_slice(rest);
         self.fill = rest.len();
     }
