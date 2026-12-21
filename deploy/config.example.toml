@@ -113,6 +113,17 @@ min_interval_secs = 600  # per attacker IP + event type
 max_per_min = 20         # global alert budget across all attackers
 server_label = ""        # shows in alerts, e.g. "droplet-1"
 
+# Your own installs comparing notes (optional, off unless peers or listen is set).
+# A key stolen from one of your servers and tried on another is traced back to who
+# took it; flagged addresses are shared. Peers talk directly over a private network
+# (VPC, WireGuard, Tailscale); messages are encrypted and authenticated with `key`.
+# [fleet]
+# name = "droplet-1"              # how this install names itself to the others
+# listen = "10.0.0.5:9300"        # a PRIVATE address; leave out to only ask, not answer
+# peers = ["10.0.0.6:9300", "10.0.0.7:9300"]
+# key = ""                        # same on every install, different from `secret` (sinkmire gen-secret)
+# share_flags = true
+
 # One [[app]] per site on this server. nginx -> listen -> (Sinkmire) -> upstream
 [[app]]
 name = "web"

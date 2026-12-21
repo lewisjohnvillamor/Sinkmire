@@ -1,11 +1,16 @@
 //! Sinkmire — a deception reverse proxy with no third-party code in it.
 
+mod agent;
 mod alerts;
+mod audit;
 mod canary;
 mod config;
 mod decoys;
 mod detect;
+mod fleet;
+mod intel;
 mod proxy;
+mod overlay;
 mod pool;
 mod state;
 mod style;
@@ -37,6 +42,9 @@ USAGE: sinkmire <command> [-c /etc/sinkmire/config.toml]
   sign         print an X-Sinkmire-Pass header (valid 5 min) so your own bots/CI skip checks
   gen-secret   print a random secret for `secret` / `pass_secret`
   health       exit 0 if a running sinkmire answers (for container health checks)
+  audit        try to tell the decoys from the real app, as a careful attacker would,
+               and list every difference found (needs Sinkmire running)
+               [--app name] [--write /api/items] [--json] [--strict]
 
 In a container, the whole config can be passed in the SINKMIRE_CONFIG_TOML variable.
   --version";
@@ -96,6 +104,14 @@ fn main() {
             }).unwrap_or(false);
             std::process::exit(if ok { 0 } else { 1 });
         }
+        "audit" => {
+            let c = load();
+            let opt = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str);
+            let ok = audit::run(&c, opt("--app"), opt("--write"), args.iter().any(|a| a == "--json"));
+            if !ok && args.iter().any(|a| a == "--strict") {
+                std::process::exit(1);
+            }
+        }
         "run" => run(load()),
         _ => {
             say!("{HELP}");
@@ -152,6 +168,7 @@ fn run(cfg: Config) {
         });
     }
 
+    fleet::start(st.clone());
     let all_apps = apps.clone();
     for app in apps {
         let listener = TcpListener::bind(app.app.listen).unwrap_or_else(|e| die(&format!("can't listen on {}: {e}", app.app.listen)));
@@ -254,7 +271,9 @@ fn admin(st: &State, apps: &[Arc<AppCtx>], s: &mut TcpStream) {
                 ("text/plain", ips.iter().map(|i| format!("{i}\n")).collect())
             }
         }
-        _ => ("text/plain", "endpoints: /healthz /stats /sessions[?all] /shadow-writes /intel[?format=nginx|json]\n".to_string()),
+        "/export/stix" => ("application/json", intel::stix(st)),
+        "/export/misp" => ("application/json", intel::misp(st)),
+        _ => ("text/plain", "endpoints: /healthz /stats /sessions[?all] /shadow-writes /intel[?format=nginx|json] /export/stix /export/misp\n".to_string()),
     };
     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
 }

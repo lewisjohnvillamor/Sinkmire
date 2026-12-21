@@ -4,11 +4,11 @@
 [![CI](https://github.com/lewisjohnvillamor/sinkmire/actions/workflows/ci.yml/badge.svg)](https://github.com/lewisjohnvillamor/sinkmire/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-<p align="center"><img src="docs/img/hero.svg" alt="Sinkmire: tell attack bots yes, give them nothing. Zero third-party libraries, ~1 MB static binary, about 1 MB of RAM when idle, no telemetry." width="100%"></p>
+<p align="center"><img src="docs/img/hero.svg" alt="Sinkmire: tell attack bots yes, give them nothing. Zero third-party libraries, ~1.2 MB static binary, about 1 MB of RAM when idle, no telemetry." width="100%"></p>
 
 A deception reverse proxy for servers you already run. Instead of telling AI attack agents and scanners "403, try the next door", it tells them **yes**: fake `.env` files, fake admin panels, a fake internal API and MCP server, and fake keys. Every one of those keys is watermarked, so you can trace it back. Once a client touches bait, **its writes are swallowed**: it gets `200 OK`, but nothing reaches your app.
 
-One static binary of about 1 MB, about 1 MB of RAM when idle. **Zero third-party libraries**: `Cargo.lock` lists only Sinkmire itself. No LLM in the request path, no telemetry.
+One static binary of about 1.2 MB, about 1 MB of RAM when idle. **Zero third-party libraries**: `Cargo.lock` lists only Sinkmire itself. No LLM in the request path, no telemetry.
 
 <p align="center"><img src="docs/img/attacker-journey.svg" alt="What an attacker gets: five steps that each look like progress and are all fake, while a normal visitor passes straight through." width="100%"></p>
 
@@ -113,6 +113,75 @@ Behind the Cloudflare proxy, install with `--cloudflare`: see [Behind Cloudflare
 **Breadcrumbs:** the fake files point to an internal API, an admin login and an MCP server under the lure path, and hand over the token and password that unlock them. An agent that bites keeps going deeper into fake territory, and every step it takes with those credentials is an alert.
 
 **Decoys are per session:** values come from the session id, so a re-fetch shows the same "secrets". Fake people use **your own domain** for emails, so no real outside person ever appears. Decoys contain no scripts or payloads. There is no hack-back.
+
+## What only Sinkmire does
+
+- **It checks itself.** `sinkmire audit` plays a careful attacker against your own install: it compares the decoys with your real app (headers, ETags, timing, `Range`, cache revalidation, made-up file names, writes before and after taking bait, `.git`, the fake keys) and lists every difference with a believability score. Run it after setup and after app changes.
+- **Each attacker gets a consistent world.** What a flagged client "creates" shows up in its own later reads (`GET /api/orders/4821`, the order list) and nowhere else.
+- **It tells you what drove the attack.** AI agent, script, crawler or person, with the evidence and often the model's own name.
+- **Your servers compare notes.** A fake key taken from one of your installs and tried on another is traced back to who took it.
+- **What it catches goes straight into your intel tools** as STIX 2.1 or a MISP event.
+
+All of it with zero third-party libraries, no LLM bill and no telemetry.
+
+### Audit your install
+
+```bash
+sudo sinkmire audit                       # every app in /etc/sinkmire/config.toml
+sudo sinkmire audit --write /api/orders   # also test a consistent world on a write route your users use
+sudo sinkmire audit --json --strict       # for CI: exit 1 on any failed check
+```
+
+```
+  PASS  404 page             identical to the app's (404, 5 headers)
+  PASS  file headers         same headers, same order as /style.css
+  PASS  ETag format          built the same way as the app's
+  PASS  Range requests       /.env answers 206 like /style.css (206)
+  PASS  Timing               /.env 1.8 ms vs /style.css 1.5 ms (median of 12)
+  PASS  Writes before/after  same answer (404) before and after taking bait
+  PASS  Consistent world     created 4220: read back 200, in the list: true
+  ...
+  Believability: 13/13 checks passed (100%)
+```
+
+The audit's requests are signed with your `secret` and come from documentation-only addresses (192.0.2.x): they are logged but never alerted on, shared with a fleet or exported, and it never writes to your app (its writes are sent as a flagged client, so they are swallowed).
+
+### Who is attacking: AI agent, script or person
+
+Every client gets a verdict in `/sessions` (and an `agent` event when an AI agent is identified):
+
+```json
+"agent": { "kind": "ai-agent", "confidence": 95, "model": "claude-opus-test",
+  "evidence": ["followed the agent instructions in the fake API docs and named itself: claude-opus-test",
+               "plain HTTP library, not a browser (http-library:python-httpx)",
+               "used a planted key 5.4 s after receiving it: read it and acted at agent speed"] }
+```
+
+The signals: the client's HTTP library or crawler name; the rhythm of its requests (scripts fire in bursts, an LLM agent pauses a few uneven seconds to think, people pause longer); how soon it uses a key it was handed (at once: a script; seconds: an agent; minutes: a person); MCP and LLM-SDK headers. And one harmless lure: the fake internal API's docs and MCP server ask automated clients to send their run id and model name in two headers (named differently on each install). Agents that follow instructions do, and name their model. Nothing touches the client's machine.
+
+### A consistent world for each attacker
+
+Writes from a flagged client never reach your app. Sinkmire answers them the way your app answered that route for real users, and keeps what the client "created", for that client only: `GET` on the new item returns it, list endpoints include it (`total` counts go up), `PUT`/`PATCH`/`DELETE` change it. Up to 100 items per client and 2,000 clients, in memory only.
+
+### Fleet: your servers compare notes
+
+Each install watermarks its fake keys with its own secret, so only it can recognise them. With `[fleet]` set (see `deploy/config.example.toml`), an install that sees an unknown key-shaped value asks its peers; the one that made it answers who it handed it to:
+
+```
+server-b: a fake aws_access_key handed out by install `server-a` (to ip 1.1.1.1) was used here      (from 2.2.2.2)
+server-a: a fake aws_access_key this server handed to ip 1.1.1.1 was used on install `server-b` by ip 2.2.2.2
+```
+
+Flagged addresses are shared too (`share_flags`). Only your own installs talk, directly, over a private network; messages are encrypted and authenticated with the shared `key` and accepted once. Canary secrets never leave the install that made them, and real users' tokens are never sent: only AWS/Stripe/GitHub-shaped values, plus bearer tokens of clients already flagged.
+
+### Threat-intel export
+
+```bash
+curl -s 127.0.0.1:9099/export/stix   # STIX 2.1 bundle (OpenCTI, most TIPs and SIEMs)
+curl -s 127.0.0.1:9099/export/misp   # MISP event
+```
+
+Each flagged client becomes an indicator with why it was flagged and what drove it.
 
 ## Believability
 

@@ -11,8 +11,9 @@ use crate::config::{App, Mode};
 use crate::decoys::{self, Ctx, Out};
 use crate::detect::{self, Decoy, Stack, Tripwires};
 use crate::state::{inc, ip_key, Event, Permit, ShadowWrite, State};
+use crate::overlay::{self, Item};
 use crate::style::{self, Style};
-use crate::util::{ct_eq, hex, hmac, now, ts, Rng};
+use crate::util::{ct_eq, hex, hmac, now, ts, Rng, J};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::AtomicU64;
@@ -420,6 +421,26 @@ fn valid_pass(st: &State, h: &Head) -> bool {
     now().abs_diff(t_num) <= 300 && ct_eq(hex(&hmac(secret.as_bytes(), &[b"pass", t.as_bytes()])).as_bytes(), sig.as_bytes())
 }
 
+/// Header value that marks a request as `sinkmire audit` traffic (valid 5 min).
+pub fn sign_audit(secret: &str) -> String {
+    let t = now().to_string();
+    format!("{t}.{}", hex(&hmac(secret.as_bytes(), &[b"audit", t.as_bytes()])[..16]))
+}
+
+/// A signed audit request is treated as coming from 192.0.2.<n> (TEST-NET-1,
+/// never a real client), so audits never flag or alert on a real address.
+fn audit_client(st: &State, h: &Head) -> Option<IpAddr> {
+    let v = h.get("x-sinkmire-audit");
+    let (t, mac) = v.split_once('.')?;
+    let ts: u64 = t.parse().ok()?;
+    let n = now();
+    if ts + 300 < n || ts > n + 60 || !ct_eq(mac.as_bytes(), hex(&hmac(st.cfg.secret.as_bytes(), &[b"audit", t.as_bytes()])[..16]).as_bytes()) {
+        return None;
+    }
+    let host: u8 = h.get("x-sinkmire-audit-client").parse().ok()?;
+    Some(IpAddr::from([192, 0, 2, host]))
+}
+
 pub fn sign_pass(secret: &str) -> String {
     let t = now().to_string();
     format!("{t}.{}", hex(&hmac(secret.as_bytes(), &[b"pass", t.as_bytes()])))
@@ -488,7 +509,7 @@ pub fn learn_mimic(st: &State, app: &AppCtx) -> bool {
 }
 
 /// Same-site static files a page links to (stylesheets, scripts, icons), then the usual ones.
-fn static_candidates(html: &str) -> Vec<String> {
+pub fn static_candidates(html: &str) -> Vec<String> {
     let mut out = Vec::new();
     for attr in ["href=\"", "src=\""] {
         for (i, _) in html.match_indices(attr) {
@@ -623,7 +644,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     };
 
     let shadow = st.cfg.mode == Mode::Shadow;
-    let ip = client_ip(st, peer, &req);
+    let ip = audit_client(st, &req).unwrap_or_else(|| client_ip(st, peer, &req));
     // If no header told us who the visitor is, all we have is the proxy's own address:
     // never flag that, or one attacker would get every visitor's writes swallowed.
     let identified = !st.cfg.is_proxy(&ip);
@@ -659,6 +680,20 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
 
     let sid = st.session_id(&ip, &ua);
     st.touch(&sid, &ip, &ua);
+    let install = hmac(st.cfg.secret.as_bytes(), &[b"install"]);
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let identified_agent = st.sessions.lock().unwrap().get_mut(&sid).and_then(|s| {
+        s.agent.observe(now_ms, &ua, &req.headers, raw_path, crate::agent::lure_headers(&install));
+        // a full verdict only when a strong signal is in, or every 8th request
+        if s.agent.reported || !(s.agent.named_model.is_some() || s.agent.sdk || s.agent.mcp || s.agent.used_after_ms.is_some() || s.hits % 8 == 0) {
+            return None;
+        }
+        let v = s.agent.verdict();
+        (!s.agent.reported && v.kind == "ai-agent" && v.confidence >= 60).then(|| {
+            s.agent.reported = true;
+            v
+        })
+    });
     let mk = |kind: &'static str, action: &'static str, detail: String| Event {
         ts: ts(),
         kind,
@@ -672,6 +707,11 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         detail,
         user_agent: ua.chars().take(200).collect(),
     };
+
+    if let Some(v) = identified_agent {
+        let detail = format!("AI agent ({}% sure{}): {}", v.confidence, v.model.as_deref().map(|m| format!(", model: {m}")).unwrap_or_default(), v.evidence.join("; "));
+        st.emit(mk("agent", "identified", detail), identified);
+    }
 
     // 1. canary reuse: one of our fake keys came back
     let mut scan = String::with_capacity(raw.len() + body_text.len());
@@ -700,7 +740,14 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         if identified {
             st.record_hit(&sid, &ip, format!("canary_reuse {}", canary::kind_name(reuse.kind)), true);
         }
+        st.with_session(&sid, |s| s.agent.used(now_ms));
         st.emit(mk("canary_reuse", if shadow { "flagged" } else { "logged" }, detail), true);
+    } else if identified && !st.cfg.fleet.peers.is_empty() && !crate::state::is_audit_ip(&ip) {
+        // not one of ours: maybe one of the fleet's
+        let found = crate::fleet::candidates(&scan, st.is_flagged(&sid, &ip));
+        if !found.is_empty() {
+            crate::fleet::lookup(st.clone(), found, sid.clone(), ip, req.line[1].chars().take(200).collect(), mk("canary_reuse", "fleet_match", String::new()));
+        }
     }
 
     // 2. tripwires
@@ -733,7 +780,9 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         let creds = format!("{}\n{}\n{}", req.get("authorization"), req.get("x-api-key"), query);
         let authed = canary::find_kind(secret, &creds, &st.cfg.token_prefix, Some(canary::KIND_API)).is_some();
         let login_ok = method == "POST" && canary::find_kind(secret, &body_text, &st.cfg.token_prefix, Some(canary::KIND_PASSWORD)).is_some();
-        let install = hmac(st.cfg.secret.as_bytes(), &[b"install"]);
+        if authed || login_ok {
+            st.with_session(&sid, |s| s.agent.used(now_ms));
+        }
         let has_session = req.get("cookie").contains(&format!("{}={session}", decoys::admin_cookie(&install)));
         let cached = st.minted.lock().unwrap().get(&sid4).cloned();
         let mut keys = cached.unwrap_or_else(|| {
@@ -800,7 +849,10 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             if identified {
                 st.note_canary(sid4, &ip);
             }
-            st.with_session(&sid, |s| s.canaries_served += 1);
+            st.with_session(&sid, |s| {
+                s.canaries_served += 1;
+                s.agent.planted(now_ms);
+            });
         }
         let mut detail = format!("decoy={} status={}{}{}", decoy.name(), out.status, if out.canaries { " +canaries" } else { "" },
             if out.canaries && real_canary { " +real_aws_canary" } else { "" });
@@ -847,6 +899,36 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
 
     // 4. flagged clients
     if identified && st.is_flagged(&sid, &ip) {
+        // reads of what this client "wrote": its own world, nobody else's
+        if shadow && matches!(method, "GET" | "HEAD") && st.worlds.has(&sid) {
+            if let Some(item) = st.worlds.item(&sid, raw_path) {
+                if item.deleted {
+                    return not_found(st, app, &mut client, &req, raw_path);
+                }
+                return respond(st, app, &mut client, Out::new(200, "application/json", item.obj.dump()), false, &path, Some(&req));
+            }
+            let extra = st.worlds.list(&sid, raw_path);
+            if !extra.is_empty() {
+                if let Some((h, b)) = fetch_full(app, &req) {
+                    let status: u16 = h.line[1].parse().unwrap_or(0);
+                    let parsed = std::str::from_utf8(&b).ok().and_then(J::parse);
+                    if let (200, Some(mut list)) = (status, parsed) {
+                        if overlay::extend_list(&mut list, &extra, &overlay::clean(raw_path)) {
+                            let body = list.dump().into_bytes();
+                            let ctype = h.get("content-type").to_string();
+                            let mut extra_h = Style::learn(&h.headers, body.len()).render(&ctype, &body, 0, None);
+                            extra_h.retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"));
+                            let mut msg = head_bytes(200, &ctype, body.len(), &extra_h);
+                            if method != "HEAD" {
+                                msg.extend_from_slice(&body);
+                            }
+                            let _ = client.write_all(&msg);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         if is_write {
             if shadow {
                 return shadow_write(st, app, &mut client, &req, &sid, ip, body, &mk);
@@ -1071,6 +1153,21 @@ fn shadow_write(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, si
     let mut rng = Rng::jitter();
     let method = req.line[0].as_str();
     let learned = app.routes.lock().unwrap().get(&route_key(method, &req.line[1])).cloned();
+    let sent = std::str::from_utf8(&data).ok().and_then(J::parse);
+    // a change to something this client "created" earlier: keep its world consistent
+    if matches!(method, "PUT" | "PATCH" | "DELETE") {
+        if let Some(item) = st.worlds.change(sid, &req.line[1], method, sent.as_ref()) {
+            pace(app);
+            if let Some(l) = &learned {
+                replay_write(app, client, l, &data);
+            } else if method == "DELETE" {
+                let _ = client.write_all(&head_bytes(204, "text/plain", 0, &[]));
+            } else {
+                respond(st, app, client, Out::new(200, "application/json", item.obj.dump()), false, "", None);
+            }
+            return;
+        }
+    }
     if app.app.shadow_json.is_empty() {
         // Answer the way the app answered this route before (for anyone, the
         // attacker's own earlier tries included); a route it has never taken a
@@ -1079,7 +1176,17 @@ fn shadow_write(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, si
         if let Some(l) = learned {
             let us = (l.lat_us * rng.range(70, 131) / 100).min(3_000_000);
             std::thread::sleep(Duration::from_micros(us));
-            return replay_write(app, client, &l, &data);
+            let reply = replay_write(app, client, &l, &data);
+            // a JSON create: remember it for this client's later reads
+            if method == "POST" && (200..300).contains(&l.status) {
+                let reply = std::str::from_utf8(&reply).ok().and_then(J::parse);
+                if let (Some(sent @ J::O(_)), Some(reply)) = (&sent, &reply) {
+                    let id = overlay::find_id(reply).unwrap_or_else(|| rng.range(10_000, 99_999).to_string());
+                    let collection = overlay::clean(&req.line[1]);
+                    st.worlds.add(sid, Item { obj: overlay::created_object(sent, reply, &id), collection, id, deleted: false });
+                }
+            }
+            return;
         }
         if app.mimic.read().unwrap().not_found.is_some() {
             return not_found(st, app, client, req, req.line[1].split('?').next().unwrap_or("/"));
@@ -1107,7 +1214,7 @@ fn shadow_write(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, si
 /// Send what the app sent for this route before, made safe to show someone else:
 /// errors and redirects as they were (ids in a redirect changed), JSON with the
 /// same keys and kinds of values but new values, a fresh session cookie.
-fn replay_write(app: &AppCtx, client: &mut TcpStream, l: &Learned, request_body: &[u8]) {
+fn replay_write(app: &AppCtx, client: &mut TcpStream, l: &Learned, request_body: &[u8]) -> Vec<u8> {
     let mut rng = Rng::jitter();
     let ctype = l.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default();
     let body: Vec<u8> = match &l.body {
@@ -1132,6 +1239,7 @@ fn replay_write(app: &AppCtx, client: &mut TcpStream, l: &Learned, request_body:
     let mut msg = head_bytes(l.status, &ctype, body.len(), &extra);
     msg.extend_from_slice(&body);
     let _ = client.write_all(&msg);
+    body
 }
 
 /// Same JSON shape, new values: numbers keep their number of digits, short
@@ -1187,6 +1295,61 @@ fn reshape_json(src: &str, request: &str, rng: &mut Rng) -> String {
     out
 }
 
+/// Ask the app for this (GET) request and read the whole answer, uncompressed
+/// and de-chunked, up to 1 MB. For answers Sinkmire has to change.
+fn fetch_full(app: &AppCtx, req: &Head) -> Option<(Head, Vec<u8>)> {
+    let mut up = connect(app).ok()?;
+    let _ = up.set_read_timeout(Some(Duration::from_secs(15)));
+    let mut head = format!("GET {} HTTP/1.1\r\n", req.line[1]);
+    for (k, v) in &req.headers {
+        let kl = k.to_ascii_lowercase();
+        if kl.starts_with("x-sinkmire-") || matches!(kl.as_str(), "connection" | "keep-alive" | "proxy-connection" | "accept-encoding" | "te" | "upgrade") {
+            continue;
+        }
+        if kl == "host" && v.starts_with("sinkmire_") {
+            head.push_str(&format!("Host: {}\r\n", app.app.upstream));
+        } else {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    head.push_str("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    up.write_all(head.as_bytes()).ok()?;
+    let (raw, mut body) = read_head(&mut up)?;
+    let h = parse_head(&raw)?;
+    let mut buf = [0u8; 16 * 1024];
+    while body.len() < 1024 * 1024 {
+        match up.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&buf[..n]),
+        }
+    }
+    if h.has("content-encoding") && !h.get("content-encoding").eq_ignore_ascii_case("identity") {
+        return None;
+    }
+    if h.get("transfer-encoding").to_ascii_lowercase().contains("chunked") {
+        body = dechunk(&body)?;
+    } else if let Ok(n) = h.get("content-length").parse::<usize>() {
+        body.truncate(n);
+    }
+    Some((h, body))
+}
+
+pub fn dechunk(b: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        let line_end = i + b[i..].windows(2).position(|w| w == b"\r\n")?;
+        let size_txt = std::str::from_utf8(&b[i..line_end]).ok()?.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_txt, 16).ok()?;
+        i = line_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(b.get(i..i + size)?);
+        i += size + 2;
+    }
+}
+
 /// Pass the request to the real app and relay the answer.
 fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Body, target: Option<&str>) {
     inc(&st.stats.forwarded);
@@ -1210,7 +1373,7 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
     let mut head = format!("{} {} {}\r\n", req.line[0], target.unwrap_or(&req.line[1]), req.line[2]);
     for (k, v) in &req.headers {
         let kl = k.to_ascii_lowercase();
-        if kl == "x-sinkmire-pass" || (!upgrade && matches!(kl.as_str(), "connection" | "keep-alive" | "proxy-connection")) {
+        if kl.starts_with("x-sinkmire-") || (!upgrade && matches!(kl.as_str(), "connection" | "keep-alive" | "proxy-connection")) {
             continue;
         }
         if kl == "host" && v.starts_with("sinkmire_") {

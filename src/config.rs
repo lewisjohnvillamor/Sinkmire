@@ -45,6 +45,27 @@ pub struct Alerts {
     pub server_label: String,
 }
 
+/// Your own Sinkmire installs telling each other about canary keys and flagged
+/// addresses. Off unless `peers` or `listen` is set.
+#[derive(Debug, Clone, Default)]
+pub struct Fleet {
+    /// how this install names itself to the others
+    pub name: String,
+    /// where to accept peers (a private address: VPC, WireGuard, Tailscale)
+    pub listen: String,
+    pub peers: Vec<String>,
+    /// shared secret, the same on every install (`sinkmire gen-secret`)
+    pub key: String,
+    /// tell peers about addresses flagged here, and accept theirs
+    pub share_flags: bool,
+}
+
+impl Fleet {
+    pub fn on(&self) -> bool {
+        !self.peers.is_empty() || !self.listen.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub mode: Mode,
@@ -79,6 +100,7 @@ pub struct Config {
     pub disable_tripwires: Vec<String>,
     pub extra_tripwires: Vec<ExtraTrip>,
     pub alerts: Alerts,
+    pub fleet: Fleet,
     pub data_dir: String,
     pub max_scan_bytes: usize,
     pub max_shadow_body: usize,
@@ -254,6 +276,7 @@ impl Config {
             disable_tripwires: vec![],
             extra_tripwires: vec![],
             alerts: Alerts { kind: "none".into(), url: String::new(), telegram_chat_id: String::new(), min_interval_secs: 600, max_per_min: 20, server_label: String::new() },
+            fleet: Fleet { share_flags: true, ..Fleet::default() },
             data_dir: "/var/lib/sinkmire".into(),
             max_scan_bytes: 64 * 1024,
             max_shadow_body: 1024 * 1024,
@@ -273,7 +296,7 @@ impl Config {
             warnings: vec![],
         };
         #[derive(PartialEq)]
-        enum Sec { Root, Alerts, App, Unknown }
+        enum Sec { Root, Alerts, Fleet, App, Unknown }
         let mut sec = Sec::Root;
         // (name, listen, upstream, public_host, disabled)
         let mut apps: Vec<(String, String, String, String, Vec<String>)> = vec![];
@@ -292,6 +315,7 @@ impl Config {
             let at = |e: String| format!("line {}: {e}", n + 1);
             match line {
                 "[alerts]" => { sec = Sec::Alerts; continue }
+                "[fleet]" => { sec = Sec::Fleet; continue }
                 "[[app]]" => { sec = Sec::App; apps.push(Default::default()); extras.push((None, String::new(), 0)); continue }
                 l if l.starts_with('[') => {
                     c.warnings.push(at(format!("unknown section {l} ignored (a typo, or written for a newer Sinkmire?)")));
@@ -365,6 +389,14 @@ impl Config {
                         "server_label" => c.alerts.server_label = v.s()?,
                         _ => return Err("unknown [alerts] setting".into()),
                     },
+                    Sec::Fleet => match key {
+                        "name" => c.fleet.name = v.s()?,
+                        "listen" => c.fleet.listen = v.s()?,
+                        "peers" => c.fleet.peers = v.strs()?,
+                        "key" => c.fleet.key = v.s()?,
+                        "share_flags" => c.fleet.share_flags = v.b()?,
+                        _ => return Err("unknown [fleet] setting".into()),
+                    },
                     Sec::Unknown => {}
                     Sec::App => {
                         let a = apps.last_mut().unwrap();
@@ -410,6 +442,23 @@ impl Config {
         }
         if !c.health_path.is_empty() && (!c.health_path.starts_with('/') || c.health_path.len() < 12 || !c.health_path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b))) {
             return Err("health_path must start with / and be at least 12 characters of letters, digits, - _ . (make it hard to guess)".into());
+        }
+        if c.fleet.on() {
+            if c.fleet.key.len() < 32 {
+                return Err("[fleet] key must be at least 32 characters, the same on every install (run `sinkmire gen-secret`)".into());
+            }
+            if c.fleet.key == c.secret {
+                return Err("[fleet] key must differ from `secret` (peers must not be able to read this install's canary keys)".into());
+            }
+            if !c.fleet.listen.is_empty() && c.fleet.listen.parse::<std::net::SocketAddr>().is_err() {
+                return Err("[fleet] listen must be an address:port, e.g. 10.0.0.5:9300".into());
+            }
+            if let Some(p) = c.fleet.peers.iter().find(|p| !p.contains(':') || p.len() > 255) {
+                return Err(format!("[fleet] peer `{p}` must be host:port"));
+            }
+            if c.fleet.name.is_empty() {
+                c.fleet.name = c.site_name.clone();
+            }
         }
         if c.canary_aws_key_id.is_empty() != c.canary_aws_secret.is_empty() {
             return Err("set both canary_aws_key_id and canary_aws_secret, or neither".into());
