@@ -38,6 +38,8 @@ pub struct Session {
     pub canaries_served: u32,
     pub recent: VecDeque<String>,
     pub agent: crate::agent::Track,
+    /// weak signals seen (a look-alike attack string, a guessed admin path)
+    pub suspicion: u8,
 }
 
 impl Session {
@@ -254,6 +256,7 @@ impl State {
             canaries_served: 0,
             recent: VecDeque::new(),
             agent: Default::default(),
+            suspicion: 0,
         });
     }
 

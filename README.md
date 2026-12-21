@@ -183,6 +183,10 @@ curl -s 127.0.0.1:9099/export/misp   # MISP event
 
 Each flagged client becomes an indicator with why it was flagged and what drove it.
 
+## Accuracy
+
+On realistic traffic (57 normal clients including searches that look like attacks, webhooks, bots and monitors; 28 attackers using 130 known techniques and evasions): **no false alarms, 99% of attack requests noticed**. Look-alikes in ordinary text pass through untouched unless a client repeats them, and guessed paths only count when your app doesn't have them. Method and numbers: [docs/accuracy.md](docs/accuracy.md).
+
 ## Believability
 
 A decoy only wastes an attacker's time while it passes for real. Sinkmire adapts its bait to the app it protects:
