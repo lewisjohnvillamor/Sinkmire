@@ -12,6 +12,7 @@ mod intel;
 mod proxy;
 mod overlay;
 mod pool;
+mod sigs;
 mod state;
 mod style;
 mod util;
@@ -139,7 +140,7 @@ fn run(cfg: Config) {
     let mut apps = Vec::new();
     for a in &cfg.apps {
         let trips = detect::Tripwires::build(&cfg, &a.disable_tripwires).unwrap_or_else(|e| die(&e));
-        apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default(), addrs: Default::default(), lat_us: Default::default(), routes: Default::default() }));
+        apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default(), addrs: Default::default(), lat_us: Default::default(), routes: Default::default(), idle: Default::default() }));
     }
     for w in &cfg.warnings {
         eprintln!("warning: config {w}");
@@ -176,17 +177,13 @@ fn run(cfg: Config) {
         let st = st.clone();
         let workers = Arc::new(pool::Pool::default());
         spawn("accept", move || {
-            for conn in listener.incoming() {
-                let Ok(stream) = conn else { continue };
+            loop {
+                let Ok((stream, peer)) = listener.accept() else { continue };
                 // Over the connection cap we hang up at once; nginx then uses its backup
                 // route straight to the app, so overload fails open, not closed.
                 let Some(permit) = st.conns.try_enter() else {
                     state::inc(&st.stats.conns_refused);
                     continue;
-                };
-                let peer = match stream.peer_addr() {
-                    Ok(p) => p,
-                    Err(_) => continue,
                 };
                 let (st2, app2) = (st.clone(), app.clone());
                 let r = workers.run(Box::new(move || {

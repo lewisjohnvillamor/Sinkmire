@@ -40,6 +40,30 @@ pub struct Session {
     pub agent: crate::agent::Track,
     /// weak signals seen (a look-alike attack string, a guessed admin path)
     pub suspicion: u8,
+    /// pages asked for that don't exist, in the current minute
+    pub misses: Misses,
+}
+
+/// Counts "not found" answers to spot someone working through a list of paths.
+#[derive(Clone, Debug, Default)]
+pub struct Misses {
+    since: u64,
+    hits_before: u64,
+    missed: u32,
+}
+
+impl Misses {
+    /// Note a miss at `now` (seconds); `hits` is the client's request count so
+    /// far. True once 25 pages were missed within a minute and at least 8 in 10
+    /// requests found nothing: people and crawlers mostly follow links that work.
+    pub fn note(&mut self, now: u64, hits: u64) -> bool {
+        if now.saturating_sub(self.since) > 60 {
+            *self = Misses { since: now, hits_before: hits.saturating_sub(1), missed: 0 };
+        }
+        self.missed += 1;
+        let asked = hits.saturating_sub(self.hits_before).max(1);
+        self.missed >= 25 && self.missed as u64 * 10 >= asked * 8
+    }
 }
 
 impl Session {
@@ -257,6 +281,7 @@ impl State {
             recent: VecDeque::new(),
             agent: Default::default(),
             suspicion: 0,
+            misses: Default::default(),
         });
     }
 
@@ -420,5 +445,22 @@ impl State {
             q.pop_front();
         }
         q.push_back(w);
+    }
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::Misses;
+    #[test]
+    fn path_scans_and_dead_links() {
+        // a scanner: everything missing
+        let mut m = Misses::default();
+        assert_eq!((1..=40u64).position(|i| m.note(1000 + i / 10, i)), Some(24));
+        // a visitor on a site with many broken links: every third request misses
+        let mut m = Misses::default();
+        assert!(!(1..=300u64).filter(|i| i % 3 == 0).any(|i| m.note(1000 + i / 10, i)));
+        // a crawler revisiting dead pages, one every five seconds
+        let mut m = Misses::default();
+        assert!(!(1..=200u64).any(|i| m.note(1000 + i * 5, i)));
     }
 }

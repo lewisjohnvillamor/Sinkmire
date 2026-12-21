@@ -28,6 +28,7 @@ site_name = "Acme"
 profile = "standard"
 # Fine-tune any one of them (overrides the profile):
 # maze_page_size = 60
+# upstream_keepalive = 16     # connections to each app kept open for reuse (reads only); 0 = off
 # drip_secs = 20
 # max_tarpit = 200
 # ---------------------------------------------------------------------------

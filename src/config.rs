@@ -110,6 +110,8 @@ pub struct Config {
     pub max_events_per_sec: u32,
     pub max_log_mb: u64,
     pub upstream_timeout_secs: u64,
+    /// idle connections to each app kept for the next request (0: a new one every time)
+    pub upstream_keepalive: usize,
     // intensity — set as a group by `profile`, each overridable
     pub profile: String,
     pub maze_page_size: u64,
@@ -286,6 +288,7 @@ impl Config {
             max_events_per_sec: 50,
             max_log_mb: 200,
             upstream_timeout_secs: 120,
+            upstream_keepalive: 16,
             profile: "standard".into(),
             maze_page_size: 0,
             drip_secs: u64::MAX,
@@ -368,6 +371,7 @@ impl Config {
                         "mimic_headers" => c.mimic_headers = v.b()?,
                         "max_events_per_sec" => c.max_events_per_sec = v.i()? as u32,
                         "max_log_mb" => c.max_log_mb = v.i()?,
+                        "upstream_keepalive" => c.upstream_keepalive = v.i()?.min(256) as usize,
                         "upstream_timeout_secs" => c.upstream_timeout_secs = v.i()?.max(5),
                         "profile" => c.profile = v.s()?,
                         "maze_page_size" => c.maze_page_size = v.i()?,

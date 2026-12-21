@@ -10,6 +10,7 @@ use crate::canary;
 use crate::config::{App, Mode};
 use crate::decoys::{self, Ctx, Out};
 use crate::detect::{self, Decoy, Stack, Tripwires};
+use crate::sigs;
 use crate::state::{inc, ip_key, Event, Permit, ShadowWrite, State};
 use crate::overlay::{self, Item};
 use crate::style::{self, Style};
@@ -38,6 +39,43 @@ pub struct AppCtx {
     /// What the app answered for writes, by route (`POST /api/orders/:id`), so a
     /// swallowed write gets the same kind of answer the app gives.
     pub routes: Mutex<std::collections::HashMap<String, Learned>>,
+    /// Open connections to the app, waiting for the next request.
+    pub idle: Mutex<Vec<(Instant, TcpStream)>>,
+}
+
+/// Idle connections are dropped before apps do it themselves (Node: 5 s).
+const IDLE_MAX: Duration = Duration::from_secs(3);
+
+/// A waiting connection that is still good: recent, open, and silent. (Some
+/// servers send a 408 before closing an idle connection; that must never be
+/// taken for the answer to the next request.)
+fn take_idle(app: &AppCtx) -> Option<TcpStream> {
+    loop {
+        let s = {
+            let mut idle = app.idle.lock().unwrap();
+            let (at, s) = idle.pop()?;
+            if at.elapsed() > IDLE_MAX {
+                idle.clear(); // the rest are older still
+                return None;
+            }
+            s
+        };
+        let quiet = s.set_nonblocking(true).is_ok() && matches!(s.peek(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        if quiet && s.set_nonblocking(false).is_ok() {
+            return Some(s);
+        }
+    }
+}
+
+/// How passing on a response went.
+#[derive(PartialEq)]
+enum Relayed {
+    /// complete, and the app keeps the connection open
+    Reusable,
+    /// sent, but the connection is spent
+    Spent,
+    /// the app closed or timed out without a word
+    Nothing,
 }
 
 /// One answer of the app to a write.
@@ -316,8 +354,9 @@ fn pump(from: &mut TcpStream, to: &mut TcpStream, mut limit: Option<u64>) -> u64
 
 /// Relay a chunked body byte for byte, following the chunk sizes so we know
 /// where it ends even if the app keeps its connection open afterwards. If the
-/// framing doesn't parse, fall back to relaying until the app closes.
-fn pump_chunked(from: &mut TcpStream, to: &mut TcpStream, mut buf: Vec<u8>) {
+/// framing doesn't parse, fall back to relaying until the app closes. True if
+/// the body ended where it said it would.
+fn pump_chunked(from: &mut TcpStream, to: &mut TcpStream, mut buf: Vec<u8>) -> bool {
     // make sure `buf` holds at least `n` bytes; false on EOF/error
     fn fill(from: &mut TcpStream, buf: &mut Vec<u8>, n: usize) -> bool {
         let mut chunk = [0u8; 16 * 1024];
@@ -343,34 +382,35 @@ fn pump_chunked(from: &mut TcpStream, to: &mut TcpStream, mut buf: Vec<u8>) {
     loop {
         let Some(end) = line(from, &mut buf) else {
             let _ = to.write_all(&buf);
-            return;
+            return false;
         };
         let size_text = String::from_utf8_lossy(&buf[..end - 2]).to_string();
         let size = u64::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16);
         if to.write_all(&buf[..end]).is_err() {
-            return;
+            return false;
         }
         buf.drain(..end);
         let Ok(size) = size else {
             // not chunked after all: relay whatever comes until the app closes
             let _ = to.write_all(&buf);
             pump(from, to, None);
-            return;
+            return false;
         };
         if size == 0 {
             // trailers, then the blank line that ends the message
             loop {
                 let Some(end) = line(from, &mut buf) else {
                     let _ = to.write_all(&buf);
-                    return;
+                    return false;
                 };
                 let blank = end == 2;
                 if to.write_all(&buf[..end]).is_err() {
-                    return;
+                    return false;
                 }
                 buf.drain(..end);
                 if blank {
-                    return;
+                    // nothing may follow: the next answer would start in the wrong place
+                    return buf.is_empty();
                 }
             }
         }
@@ -378,14 +418,14 @@ fn pump_chunked(from: &mut TcpStream, to: &mut TcpStream, mut buf: Vec<u8>) {
         let mut left = size + 2;
         let take = (buf.len() as u64).min(left) as usize;
         if to.write_all(&buf[..take]).is_err() {
-            return;
+            return false;
         }
         buf.drain(..take);
         left -= take as u64;
         if left > 0 {
             let got = pump(from, to, Some(left));
             if got < left {
-                return;
+                return false;
             }
         }
     }
@@ -619,7 +659,6 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
     let Some((raw, leftover)) = read_head_by(&mut client, Some(Instant::now() + HEAD_DEADLINE)) else { return };
-    let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let Some(req) = parse_head(&raw) else { return simple(&mut client, 400, "Bad Request") };
     let mimic_stack = app.mimic.read().unwrap().stack;
     let stack = app.app.stack.or(st.cfg.stack).or(mimic_stack).unwrap_or(Stack::Generic);
@@ -664,6 +703,9 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         inc(&st.stats.unidentified);
     }
 
+    if len.unwrap_or(0) > 0 || chunked {
+        let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
+    }
     // Small bodies are read in full so they can be scanned (and so MCP decoys can read JSON-RPC).
     let mut body = match len {
         Some(0) | None if !chunked => Body::None,
@@ -870,15 +912,20 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
 
     // 3. attack signatures
     if st.cfg.signatures {
-        let target = format!("{}?{}", detect::percent_decode(raw_path), detect::percent_decode(query));
-        let form = req.get("content-type").contains("x-www-form-urlencoded");
-        let body_dec = if form { detect::percent_decode(&body_text.replace('+', " ")) } else { body_text.clone() };
-        let hit = detect::classify(&target, &body_dec, form, &ua)
-            .or_else(|| detect::header_signature(&req.headers).map(|n| (n, detect::Tier::Strong)));
+        let ct = req.get("content-type").to_ascii_lowercase();
+        let kind = if ct.contains("x-www-form-urlencoded") {
+            sigs::BodyKind::Form
+        } else if ct.contains("json") || body_text.trim_start().starts_with(['{', '[']) {
+            sigs::BodyKind::Json
+        } else {
+            sigs::BodyKind::Other
+        };
+        let hit = sigs::classify(raw_path, query, &body_text, kind, &ua)
+            .or_else(|| sigs::headers(&req.headers).map(|n| (n, sigs::Tier::Strong)));
         // A look-alike (a search for "<script> tag", an article about SQL) goes
         // through untouched; only a second one from the same client counts.
         let hit = match hit {
-            Some((sig, detect::Tier::Weak)) => {
+            Some((sig, sigs::Tier::Weak)) => {
                 let n = if identified {
                     st.sessions.lock().unwrap().get_mut(&sid).map(|s| {
                         s.suspicion = s.suspicion.saturating_add(1);
@@ -894,7 +941,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
                     None
                 }
             }
-            Some((sig, detect::Tier::Strong)) => Some(sig),
+            Some((sig, sigs::Tier::Strong)) => Some(sig),
             None => None,
         };
         if let Some(sig) = hit {
@@ -906,7 +953,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
                 //  - payload only in the query string of a GET: the app gets the same path with
                 //    the query removed, so its real page comes back and it never sees the payload
                 //  - otherwise: the app's own "not found" page, learned earlier
-                let clean_path = detect::signature(&detect::percent_decode(raw_path), "").is_none();
+                let clean_path = sigs::classify(raw_path, "", "", sigs::BodyKind::Other, "").is_none();
                 if matches!(method, "GET" | "HEAD") && clean_path && matches!(body, Body::None) {
                     st.emit(mk("signature", "absorbed", format!("signature={sig} (query removed, app answered)")), true);
                     return forward(st, app, client, &req, Body::None, Some(raw_path));
@@ -969,14 +1016,27 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     }
 
     // 5. a guessed path: flag only if the app doesn't have it
-    let probe = if identified && matches!(method, "GET" | "HEAD") { detect::probe(raw_path) } else { None };
+    let reading = identified && matches!(method, "GET" | "HEAD");
+    let probe = if reading { detect::probe(raw_path) } else { None };
     LAST_STATUS.with(|c| c.set(0));
     forward(st, app, client, &req, body, None);
+    // 6. working through a list of paths: nearly everything it asks for is missing
+    let asset = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".css", ".js", ".map", ".woff", ".woff2", ".ico"].iter().any(|e| raw_path.ends_with(e));
+    if reading && !asset && LAST_STATUS.with(|c| c.get()) == 404 {
+        let scan = st.sessions.lock().unwrap().get_mut(&sid).is_some_and(|s| {
+            let hits = s.hits as u64;
+            s.misses.note(now(), hits) && !s.flagged && s.agent.verdict().kind != "known-bot"
+        });
+        if scan {
+            let newly = st.record_hit(&sid, &ip, "path scan".into(), true);
+            st.emit(mk("probe", "flagged", "path scan: 25 or more missing pages within a minute, almost nothing found".into()), newly);
+        }
+    }
     if let Some(tier) = probe {
         let status = LAST_STATUS.with(|c| c.get());
         if matches!(status, 403 | 404) {
             let n = st.sessions.lock().unwrap().get_mut(&sid).map(|s| {
-                s.suspicion = s.suspicion.saturating_add(if tier == detect::Tier::Strong { 2 } else { 1 });
+                s.suspicion = s.suspicion.saturating_add(if tier == sigs::Tier::Strong { 2 } else { 1 });
                 s.suspicion
             }).unwrap_or(0);
             if n >= 2 {
@@ -1399,18 +1459,28 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
     inc(&st.stats.forwarded);
     let started = Instant::now();
     let timeout = Duration::from_secs(st.cfg.upstream_timeout_secs);
-    let mut up = match connect(app) {
-        Ok(s) => s,
-        Err(e) => {
-            inc(&st.stats.upstream_errors);
-            eprintln!("upstream {} error: {e}", app.app.upstream);
-            return simple(&mut client, 502, "Bad Gateway");
+    let open = || -> Option<TcpStream> {
+        match connect(app) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(timeout));
+                let _ = s.set_write_timeout(Some(timeout));
+                Some(s)
+            }
+            Err(e) => {
+                inc(&st.stats.upstream_errors);
+                eprintln!("upstream {} error: {e}", app.app.upstream);
+                None
+            }
         }
     };
-    let _ = up.set_nodelay(true);
-    let _ = up.set_read_timeout(Some(timeout));
-    let _ = up.set_write_timeout(Some(timeout));
     let upgrade = req.has("upgrade");
+    // Only reads share connections: if the app closes one at the very moment we
+    // use it, a read can be sent again on a new one, a write must not be. Logins
+    // that belong to a connection (NTLM, Kerberos) get one of their own.
+    let auth = req.get("authorization").to_ascii_lowercase();
+    let share = st.cfg.upstream_keepalive > 0 && !upgrade && matches!(req.line[0].as_str(), "GET" | "HEAD") && matches!(body, Body::None)
+        && !auth.starts_with("ntlm") && !auth.starts_with("negotiate");
 
     // Same request line, same headers. Only: drop our own pass header, fix the Host
     // nginx invented for the upstream block, and ask for one request per connection.
@@ -1427,7 +1497,7 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
         }
     }
     if !upgrade {
-        head.push_str("Connection: close\r\n");
+        head.push_str(if share { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
     }
     head.push_str("\r\n");
     let mut first = bytes(&head);
@@ -1436,6 +1506,34 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
         Body::Buffered(b) => { first.extend_from_slice(b); false }
         Body::Stream(b, _) => { first.extend_from_slice(b); true }
     };
+    if share {
+        let timing = (req.line[0] == "GET").then_some((started, &app.lat_us));
+        let mut waiting = take_idle(app);
+        loop {
+            let reused = waiting.is_some();
+            let Some(mut up) = waiting.take().or_else(open) else { return simple(&mut client, 502, "Bad Gateway") };
+            let sent = up.write_all(&first).is_ok();
+            let r = if sent { relay_response(&mut up, &mut client, req.line[0] == "HEAD", timing, None, reused) } else { Relayed::Nothing };
+            match r {
+                // it was closed under us: once more, on a new connection
+                Relayed::Nothing if reused && started.elapsed() < Duration::from_secs(2) => continue,
+                Relayed::Nothing => {
+                    inc(&st.stats.upstream_errors);
+                    return simple(&mut client, 502, "Bad Gateway");
+                }
+                Relayed::Reusable => {
+                    let mut idle = app.idle.lock().unwrap();
+                    if idle.len() < st.cfg.upstream_keepalive {
+                        idle.push((Instant::now(), up));
+                    }
+                }
+                Relayed::Spent => {}
+            }
+            let _ = client.shutdown(Shutdown::Both);
+            return;
+        }
+    }
+    let Some(mut up) = open() else { return simple(&mut client, 502, "Bad Gateway") };
     if up.write_all(&first).is_err() {
         inc(&st.stats.upstream_errors);
         return simple(&mut client, 502, "Bad Gateway");
@@ -1458,7 +1556,9 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
     let timing = (req.line[0] == "GET").then_some((started, &app.lat_us));
     let write = matches!(req.line[0].as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
     let mut cap: Option<Learned> = None;
-    relay_response(&mut up, &mut client, req.line[0] == "HEAD", timing, write.then_some(&mut cap));
+    if relay_response(&mut up, &mut client, req.line[0] == "HEAD", timing, write.then_some(&mut cap), false) == Relayed::Nothing {
+        simple(&mut client, 502, "Bad Gateway");
+    }
     if let Some(mut l) = cap {
         l.lat_us = started.elapsed().as_micros() as u64;
         let mut routes = app.routes.lock().unwrap();
@@ -1483,26 +1583,25 @@ thread_local! {
 
 /// Relay the app's response verbatim. The head is only read to learn where the
 /// message ends, so we can hang up promptly even if the app keeps its side open.
-fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, timing: Option<(Instant, &AtomicU64)>, mut cap: Option<&mut Option<Learned>>) {
+fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, timing: Option<(Instant, &AtomicU64)>, mut cap: Option<&mut Option<Learned>>, reused: bool) -> Relayed {
     let mut sent_any = false;
     loop {
         let Some((raw, rest)) = read_head(up) else {
-            if !sent_any {
-                simple(client, 502, "Bad Gateway");
-            }
-            return;
+            return if sent_any { Relayed::Spent } else { Relayed::Nothing };
         };
-        if client.write_all(&raw).is_err() {
-            return;
-        }
         sent_any = true;
         let Some(h) = parse_head(&raw) else {
             // can't interpret it: just relay bytes until the app closes
+            let _ = client.write_all(&raw);
             let _ = client.write_all(&rest);
             pump(up, client, None);
-            return;
+            return Relayed::Spent;
         };
         let status: u16 = h.line[1].parse().unwrap_or(0);
+        if reused && status == 408 {
+            // the app giving up on an idle connection, not an answer to this request
+            return Relayed::Nothing;
+        }
         if status >= 200 {
             LAST_STATUS.with(|c| c.set(status));
         }
@@ -1515,11 +1614,14 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, tim
             let new = if old == 0 { sample } else if sample < old { (old * 3 + sample) / 4 } else { (old * 63 + sample) / 64 };
             lat.store(new, Relaxed);
         }
+        if status < 200 && client.write_all(&raw).is_err() {
+            return Relayed::Spent;
+        }
         if status == 101 {
             let _ = up.set_read_timeout(Some(Duration::from_secs(3600)));
             let _ = client.write_all(&rest);
             pump(up, client, None);
-            return;
+            return Relayed::Spent;
         }
         if (100..200).contains(&status) {
             // interim response (100 Continue / 103 Early Hints): the real one follows.
@@ -1527,35 +1629,80 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, tim
             if !rest.is_empty() {
                 let _ = client.write_all(&rest);
                 pump(up, client, None);
-                return;
+                return Relayed::Spent;
             }
             continue;
         }
+        // Each client connection carries one request, whatever the app does with ours.
+        let mut out = closing_head(&raw, &h);
+        let conn = h.get("connection").to_ascii_lowercase();
+        let stays = status != 401 && !conn.contains("close") && (h.line[0] == "HTTP/1.1" || conn.contains("keep-alive"));
+        let done = |clean: bool| if clean && stays { Relayed::Reusable } else { Relayed::Spent };
         if is_head || status == 204 || status == 304 {
-            return;
+            let _ = client.write_all(&out);
+            return done(rest.is_empty());
         }
         let chunked = h.get("transfer-encoding").to_ascii_lowercase().trim_end().ends_with("chunked");
-        let len = h.get("content-length").parse::<u64>().ok();
+        // two different lengths, or a length and chunks: don't guess where the next answer starts
+        let mut lens = h.all("content-length");
+        let len = lens.next().and_then(|l| l.trim().parse::<u64>().ok());
+        let clear = lens.next().is_none() && !(chunked && len.is_some());
         if let Some(c) = cap.take() {
             let whole = !chunked && len.is_some_and(|n| n <= 4096 && rest.len() as u64 >= n) && !h.has("content-encoding");
             *c = Some(Learned { status, headers: h.headers.clone(), body: whole.then(|| rest[..len.unwrap_or(0) as usize].to_vec()), lat_us: 0 });
         }
-        match (chunked, len) {
-            (true, _) => pump_chunked(up, client, rest),
+        let clean = match (chunked, len) {
+            (true, _) => client.write_all(&out).is_ok() && pump_chunked(up, client, rest),
             (false, Some(n)) => {
+                // head and body in one packet when the body is already here
                 let take = (rest.len() as u64).min(n) as usize;
-                if client.write_all(&rest[..take]).is_ok() {
-                    pump(up, client, Some(n - take as u64));
-                }
+                out.extend_from_slice(&rest[..take]);
+                let left = n - take as u64;
+                client.write_all(&out).is_ok() && rest.len() as u64 <= n && pump(up, client, Some(left)) == left
             }
             _ => {
-                if client.write_all(&rest).is_ok() {
+                out.extend_from_slice(&rest);
+                if client.write_all(&out).is_ok() {
                     pump(up, client, None);
                 }
+                false
             }
-        }
-        return;
+        };
+        return done(clean && clear);
     }
+}
+
+/// The app's response head with `Connection: close` where the app has its
+/// `Connection` header (at the end if it has none) and no `Keep-Alive`; every
+/// other byte as it came.
+fn closing_head(raw: &[u8], h: &Head) -> Vec<u8> {
+    if h.get("connection").eq_ignore_ascii_case("close") {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw.len() + 24);
+    let mut placed = false;
+    let named = |l: &[u8], n: &str| l.len() > n.len() && l[n.len()] == b':' && l[..n.len()].eq_ignore_ascii_case(n.as_bytes());
+    let mut rest = raw;
+    while let Some(p) = rest.windows(2).position(|w| w == b"\r\n") {
+        let (l, r) = rest.split_at(p + 2);
+        rest = r;
+        if named(l, "keep-alive") {
+            continue;
+        }
+        if named(l, "connection") {
+            if !placed {
+                out.extend_from_slice(&l[.."connection".len()]);
+                out.extend_from_slice(b": close\r\n");
+            }
+            placed = true;
+            continue;
+        }
+        if l == b"\r\n" && !placed {
+            out.extend_from_slice(b"Connection: close\r\n");
+        }
+        out.extend_from_slice(l);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1573,6 +1720,15 @@ mod tests {
         assert!(parse_head(b"get / HTTP/1.1\r\n\r\n").is_none());
         assert!(parse_head(b"GET / HTTP/1.1\r\n folded: x\r\n\r\n").is_none());
         assert!(parse_head(b"GET / HTTP/1.1\r\nBad Name: x\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn response_heads_say_close() {
+        let f = |t: &str| String::from_utf8(closing_head(t.as_bytes(), &parse_head(t.as_bytes()).unwrap())).unwrap();
+        assert_eq!(f("HTTP/1.1 200 OK\r\nA: 1\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nB: 2\r\n\r\n"), "HTTP/1.1 200 OK\r\nA: 1\r\nConnection: close\r\nB: 2\r\n\r\n");
+        assert_eq!(f("HTTP/1.1 200 OK\r\nA: 1\r\n\r\n"), "HTTP/1.1 200 OK\r\nA: 1\r\nConnection: close\r\n\r\n");
+        let same = "HTTP/1.1 200 OK\r\nConnection: close\r\nA: 1\r\n\r\n";
+        assert_eq!(f(same), same);
     }
 
     #[test]
