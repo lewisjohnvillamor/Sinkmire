@@ -12,7 +12,7 @@ use crate::contain::{self, Answer, Asker, Book, Tee};
 use crate::decoys::{self, Ctx, Out};
 use crate::detect::{self, Decoy, Stack, Tripwires};
 use crate::sigs;
-use crate::state::{inc, ip_key, Event, Evidence, Permit, ShadowWrite, State};
+use crate::state::{claims_modern_browser, is_tool, FetchHeaders, inc, ip_key, Event, Evidence, Permit, ShadowWrite, State};
 use crate::overlay::{self, Item};
 use crate::style::{self, Style};
 use crate::util::{ct_eq, hex, hmac, now, ts, Rng, J};
@@ -44,6 +44,8 @@ pub struct AppCtx {
     pub idle: Mutex<Vec<(Instant, TcpStream)>>,
     /// What the app's reads look like, to make up records for contained clients.
     pub book: Book,
+    /// Do real browsers' `Sec-Fetch-*` headers arrive here?
+    pub fetch_headers: FetchHeaders,
 }
 
 /// Idle connections are dropped before apps do it themselves (Node: 5 s).
@@ -774,10 +776,18 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     // (an image, a link), or a picture in a comment, is not the visitor's doing.
     let site = req.get("sec-fetch-site");
     let own_doing = matches!(site, "" | "none" | "same-origin") && matches!(req.get("sec-fetch-dest"), "" | "empty" | "document");
+    // A script: by its own name, or because it says it is a current Chrome,
+    // Firefox or Safari and leaves out what those send with every request.
+    let modern = claims_modern_browser(&ua);
+    if modern && identified && !site.is_empty() {
+        app.fetch_headers.saw(&ip);
+    }
+    let fake_browser = modern && !req.has("sec-fetch-site") && app.fetch_headers.expected() && !req.get("x-forwarded-proto").eq_ignore_ascii_case("http");
+    let tool = fake_browser || is_tool(&ua);
     let evidence = |e: Evidence| {
-        if identified && own_doing && st.evidence(&sid, &ip, e, &ua) {
+        if identified && own_doing && st.evidence(&sid, &ip, e, tool) {
             let what = if st.cfg.contain_reads { "clearly an attacker: reads get made-up records from here on" } else { "clearly an attacker, but its reads still reach the app (contain_reads = true stops that)" };
-            st.emit(mk("contain", if shadow && st.cfg.contain_reads { "contained" } else { "would_contain" }, format!("{what}; last: {e:?}").chars().take(300).collect()), shadow && st.cfg.contain_reads);
+            st.emit(mk("contain", if shadow && st.cfg.contain_reads { "contained" } else { "would_contain" }, format!("{what}; last: {e:?}{}", if fake_browser { " by a script posing as a browser" } else { "" }).chars().take(300).collect()), shadow && st.cfg.contain_reads);
         }
     };
 
@@ -786,7 +796,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         st.emit(mk("agent", "identified", detail), identified);
     }
 
-    let contained = || shadow && st.cfg.contain_reads && identified && st.is_contained(&sid, &ip, &ua);
+    let contained = || shadow && st.cfg.contain_reads && identified && st.is_contained(&sid, &ip, tool);
 
     // 1. canary reuse: one of our fake keys came back
     let mut scan = String::with_capacity(raw.len() + body_text.len());

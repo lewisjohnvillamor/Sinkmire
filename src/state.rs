@@ -125,6 +125,52 @@ pub fn is_tool(ua: &str) -> bool {
     u.trim().is_empty() || ["curl/", "wget/", "python", "httpx", "aiohttp", "go-http-client", "node-fetch", "undici", "axios/", "libwww-perl", "httpie", "ruby", "nmap", "sqlmap", "nikto", "nuclei", "ffuf", "gobuster", "feroxbuster", "dirsearch", "wfuzz", "zgrab"].iter().any(|t| u.contains(t))
 }
 
+/// Does this User-Agent claim to be a browser that sends `Sec-Fetch-Site` with
+/// every request to an HTTPS site? (Chrome and Edge since 80 at the latest, Firefox since 90,
+/// Safari since 16.4; a margin is left.) No: older browsers, in-app web views and
+/// apps that borrow a web view's name, Chrome and Firefox on iOS, bots.
+pub fn claims_modern_browser(ua: &str) -> bool {
+    if !ua.starts_with("Mozilla/5.0 (") || ["compatible;", "; wv)", "Version/4.0 Chrome", "bot", "Bot", "CriOS", "FxiOS", "EdgiOS", "Headless", "Electron", "SamsungBrowser", "UCBrowser", "OPR/", "YaBrowser"].iter().any(|w| ua.contains(w)) {
+        return false;
+    }
+    let major = |name: &str| ua.split(name).nth(1).and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
+    if let Some(v) = major("Chrome/") {
+        return v >= 80;
+    }
+    if let Some(v) = major("Firefox/") {
+        return v >= 100;
+    }
+    // Safari names its version apart: "Version/17.4 Safari/605.1.15"
+    ua.contains(" Safari/") && major("Version/").is_some_and(|v| v >= 17)
+}
+
+/// Whether real browsers' `Sec-Fetch-*` headers reach us on this site at all.
+/// They don't on plain HTTP, or behind a proxy that drops them; there, a request
+/// without them says nothing. Two addresses must have shown them.
+#[derive(Default)]
+pub struct FetchHeaders {
+    seen: std::sync::atomic::AtomicBool,
+    first: AtomicU64,
+}
+
+impl FetchHeaders {
+    pub fn saw(&self, ip: &IpAddr) {
+        if self.seen.load(Relaxed) || is_audit_ip(ip) {
+            return;
+        }
+        let h = crate::util::sha256(ip_key(ip).as_bytes());
+        let me = u64::from_le_bytes(h[..8].try_into().unwrap()) | 1;
+        match self.first.load(Relaxed) {
+            0 => self.first.store(me, Relaxed),
+            f if f != me => self.seen.store(true, Relaxed),
+            _ => {}
+        }
+    }
+    pub fn expected(&self) -> bool {
+        self.seen.load(Relaxed)
+    }
+}
+
 impl Session {
     pub fn json(&self) -> J {
         crate::obj! {
@@ -404,8 +450,9 @@ impl State {
     }
 
     /// Note evidence against a client; true when it has just become enough.
-    pub fn evidence(&self, sid: &str, ip: &IpAddr, e: Evidence, ua: &str) -> bool {
-        let (t, tool) = (now(), is_tool(ua));
+    /// `tool`: the request came from a script, whatever it calls itself.
+    pub fn evidence(&self, sid: &str, ip: &IpAddr, e: Evidence, tool: bool) -> bool {
+        let t = now();
         let mut fresh = false;
         let mut enough = matches!(e, Evidence::Key) || (tool && matches!(e, Evidence::Bait(_)));
         self.with_session(sid, |s| {
@@ -430,13 +477,13 @@ impl State {
     /// Is this client contained? By its own doing, or as a script from an
     /// address a contained client uses. A browser or phone app from such an
     /// address is not: many people can share one.
-    pub fn is_contained(&self, sid: &str, ip: &IpAddr, ua: &str) -> bool {
+    pub fn is_contained(&self, sid: &str, ip: &IpAddr, tool: bool) -> bool {
         let t = now();
         if self.sessions.lock().unwrap().get(sid).is_some_and(|s| s.proof.until > t) {
             return true;
         }
-        let from_there = self.contained_ips.lock().unwrap().get(&ip_key(ip)).is_some_and(|e| *e > t);
-        from_there && is_tool(ua)
+        let from_there = tool && self.contained_ips.lock().unwrap().get(&ip_key(ip)).is_some_and(|e| *e > t);
+        tool && from_there
     }
 
     /// Flag an address key (from a fleet peer) for the usual flag time.
@@ -565,6 +612,39 @@ mod miss_tests {
         assert!(run(&[Attack("sqli"), Attack("xss"), Attack("path_traversal")], false));
         assert!(is_tool("curl/8.5.0") && is_tool("") && is_tool("python-requests/2.32"));
         assert!(!is_tool("okhttp/4.12.0") && !is_tool("Dart/3.5 (dart:io)") && !is_tool("Mozilla/5.0 (iPhone)"));
+    }
+    #[test]
+    fn who_claims_to_be_a_modern_browser() {
+        use super::claims_modern_browser as m;
+        for ua in ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"] {
+            assert!(m(ua), "{ua}");
+        }
+        for ua in ["Mozilla/5.0 (Windows NT 6.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/75.0.3770.100 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 6.1; rv:78.0) Gecko/20100101 Firefox/78.0",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 15_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+            "Mozilla/5.0 (Linux; Android 14; SM-A546E; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Googlebot/2.1; +http://www.google.com/bot.html) Chrome/143.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko", "okhttp/4.12.0", "Mozilla/5.0", "Chrome/", ""] {
+            assert!(!m(ua), "{ua}");
+        }
+    }
+    #[test]
+    fn fetch_headers_need_two_addresses() {
+        let f = super::FetchHeaders::default();
+        let ip = |s: &str| s.parse().unwrap();
+        f.saw(&ip("198.51.100.1"));
+        f.saw(&ip("198.51.100.1"));
+        f.saw(&ip("192.0.2.77")); // the audit's own
+        assert!(!f.expected());
+        f.saw(&ip("198.51.100.2"));
+        assert!(f.expected());
     }
     #[test]
     fn path_scans_and_dead_links() {
