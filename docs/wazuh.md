@@ -11,6 +11,7 @@ Sinkmire writes one JSON line per event to `/var/lib/sinkmire/events.jsonl`:
 | `tripwire` | a bait path was requested | `would_decoy` / `decoy` |
 | `signature` | an attack payload (SQLi, traversal, …) | `logged` / `flagged`, `absorbed` |
 | `canary_reuse` | a fake key Sinkmire handed out came back | `logged` / `flagged` |
+| `contain` | a client is clearly an attacker, and what its reads got | `would_contain` / `contained`, then `made_up`, `not_found`, `withheld` |
 | `shadow_write` | a flagged client sent a write | `would_shadow` / `swallowed` |
 
 ## 1. Agent

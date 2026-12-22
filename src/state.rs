@@ -42,6 +42,8 @@ pub struct Session {
     pub suspicion: u8,
     /// pages asked for that don't exist, in the current minute
     pub misses: Misses,
+    /// what speaks for this being an attacker, for read containment
+    pub proof: Proof,
 }
 
 /// Counts "not found" answers to spot someone working through a list of paths.
@@ -66,13 +68,70 @@ impl Misses {
     }
 }
 
+/// Something only an attacker does.
+#[derive(Clone, Copy, Debug)]
+pub enum Evidence<'a> {
+    /// asked for bait (the path)
+    Bait(&'a str),
+    /// sent an unmistakable attack (which kind)
+    Attack(&'a str),
+    /// used a fake key it had been given
+    Key,
+}
+
+/// The evidence against one client. Being flagged takes one hit and costs a
+/// visitor little; being shown made-up data must never happen to a customer, so
+/// it takes more.
+#[derive(Clone, Debug, Default)]
+pub struct Proof {
+    baits: Vec<u64>,
+    attacks: Vec<u64>,
+    /// contained until then (0: not)
+    pub until: u64,
+}
+
+/// How long after the last piece of evidence a client stays contained.
+const CONTAIN_SECS: u64 = 86_400;
+
+impl Proof {
+    /// Returns true once it is enough:
+    ///  - a fake key was used, or
+    ///  - two different baits, or a bait and an attack, or
+    ///  - one bait, asked for by a command-line tool or script, or
+    ///  - three different kinds of attack (one form field that trips a rule over
+    ///    and over is still one kind)
+    pub fn add(&mut self, e: Evidence, tool: bool) -> bool {
+        let id = |s: &str| u64::from_le_bytes(crate::util::sha256(s.as_bytes())[..8].try_into().unwrap());
+        let note = |v: &mut Vec<u64>, s: &str| {
+            let h = id(s);
+            if v.len() < 3 && !v.contains(&h) {
+                v.push(h);
+            }
+        };
+        match e {
+            Evidence::Key => return true,
+            Evidence::Bait(p) => note(&mut self.baits, p),
+            Evidence::Attack(k) => note(&mut self.attacks, k),
+        }
+        let (b, a) = (self.baits.len(), self.attacks.len());
+        b >= 2 || (b >= 1 && (a >= 1 || tool)) || a >= 3
+    }
+}
+
+/// Command-line tools and scripting libraries. Not HTTP libraries that phone
+/// apps are built with (okhttp, CFNetwork, Dart): their users share addresses.
+pub fn is_tool(ua: &str) -> bool {
+    let u = ua.to_ascii_lowercase();
+    u.trim().is_empty() || ["curl/", "wget/", "python", "httpx", "aiohttp", "go-http-client", "node-fetch", "undici", "axios/", "libwww-perl", "httpie", "ruby", "nmap", "sqlmap", "nikto", "nuclei", "ffuf", "gobuster", "feroxbuster", "dirsearch", "wfuzz", "zgrab"].iter().any(|t| u.contains(t))
+}
+
 impl Session {
     pub fn json(&self) -> J {
         crate::obj! {
             "id" => &self.id, "ip" => &self.ip, "user_agent" => &self.user_agent,
             "first_seen" => crate::util::rfc3339(self.first_seen), "last_seen" => crate::util::rfc3339(self.last_seen),
             "flagged" => self.flagged, "flag_reason" => &self.flag_reason, "hits" => self.hits,
-            "shadow_writes" => self.shadow_writes, "canaries_served" => self.canaries_served,
+            "contained" => self.proof.until > now(), "shadow_writes" => self.shadow_writes, "canaries_served" => self.canaries_served,
             "recent" => self.recent.iter().map(J::from).collect::<Vec<J>>(),
             "agent" => self.agent.verdict().json(),
         }
@@ -130,6 +189,8 @@ pub struct Stats {
     pub canary_reuse: AtomicU64,
     pub shadow_writes: AtomicU64,
     pub flagged: AtomicU64,
+    pub contained: AtomicU64,
+    pub contained_reads: AtomicU64,
     pub upstream_errors: AtomicU64,
     pub tarpit_ms: AtomicU64,
     pub tarpit_skipped: AtomicU64,
@@ -181,6 +242,8 @@ pub struct State {
     pub sessions: Mutex<HashMap<String, Session>>,
     /// ip_key -> flag expiry. Survives User-Agent rotation and a full session table.
     pub flagged_ips: Mutex<HashMap<String, u64>>,
+    /// ip_key -> containment expiry; applies to scripts and tools from that address
+    contained_ips: Mutex<HashMap<String, u64>>,
     /// first 4 bytes of a session id -> ip that was handed canaries
     canary_origin: Mutex<HashMap<[u8; 4], String>>,
     /// Keys already made for a client (making them costs a few dozen HMACs).
@@ -221,6 +284,7 @@ impl State {
             cfg,
             sessions: Mutex::new(HashMap::new()),
             flagged_ips: Mutex::new(HashMap::new()),
+            contained_ips: Mutex::new(HashMap::new()),
             canary_origin: Mutex::new(HashMap::new()),
             minted: Mutex::new(HashMap::new()),
             worlds: Default::default(),
@@ -282,6 +346,7 @@ impl State {
             agent: Default::default(),
             suspicion: 0,
             misses: Default::default(),
+            proof: Default::default(),
         });
     }
 
@@ -338,6 +403,42 @@ impl State {
         newly
     }
 
+    /// Note evidence against a client; true when it has just become enough.
+    pub fn evidence(&self, sid: &str, ip: &IpAddr, e: Evidence, ua: &str) -> bool {
+        let (t, tool) = (now(), is_tool(ua));
+        let mut fresh = false;
+        let mut enough = matches!(e, Evidence::Key) || (tool && matches!(e, Evidence::Bait(_)));
+        self.with_session(sid, |s| {
+            enough = s.proof.add(e, tool);
+            if enough {
+                fresh = s.proof.until <= t;
+                s.proof.until = t + CONTAIN_SECS;
+            }
+        });
+        if enough {
+            let mut ips = self.contained_ips.lock().unwrap();
+            if ips.len() < MAX_FLAGGED_IPS || ips.contains_key(&ip_key(ip)) {
+                ips.insert(ip_key(ip), t + self.cfg.ip_flag_secs);
+            }
+        }
+        if fresh {
+            inc(&self.stats.contained);
+        }
+        fresh
+    }
+
+    /// Is this client contained? By its own doing, or as a script from an
+    /// address a contained client uses. A browser or phone app from such an
+    /// address is not: many people can share one.
+    pub fn is_contained(&self, sid: &str, ip: &IpAddr, ua: &str) -> bool {
+        let t = now();
+        if self.sessions.lock().unwrap().get(sid).is_some_and(|s| s.proof.until > t) {
+            return true;
+        }
+        let from_there = self.contained_ips.lock().unwrap().get(&ip_key(ip)).is_some_and(|e| *e > t);
+        from_there && is_tool(ua)
+    }
+
     /// Flag an address key (from a fleet peer) for the usual flag time.
     pub fn flag_ip_key(&self, key: &str) {
         let mut ips = self.flagged_ips.lock().unwrap();
@@ -363,6 +464,7 @@ impl State {
         let (t, ttl) = (now(), self.cfg.session_ttl_secs);
         self.sessions.lock().unwrap().retain(|_, s| s.last_seen + if s.flagged { ttl * 7 } else { ttl } > t);
         self.flagged_ips.lock().unwrap().retain(|_, exp| *exp > t);
+        self.contained_ips.lock().unwrap().retain(|_, exp| *exp > t);
         self.last_alert.lock().unwrap().retain(|_, at| *at + 3600 > t);
     }
 
@@ -451,6 +553,19 @@ impl State {
 #[cfg(test)]
 mod miss_tests {
     use super::Misses;
+    #[test]
+    fn how_much_proof_containment_takes() {
+        use super::{is_tool, Evidence::*, Proof};
+        let run = |es: &[super::Evidence], tool| { let mut p = Proof::default(); es.iter().map(|e| p.add(*e, tool)).last().unwrap() };
+        assert!(run(&[Key], false));
+        assert!(run(&[Bait("/.env"), Bait("/backup.sql")], false) && run(&[Bait("/.env"), Attack("sqli")], false) && run(&[Bait("/.env")], true));
+        // one curious click, the same bait again, a field that trips one or two rules
+        assert!(!run(&[Bait("/.env")], false) && !run(&[Bait("/.env"), Bait("/.env")], false));
+        assert!(!run(&[Attack("sqli"), Attack("sqli"), Attack("sqli"), Attack("sqli"), Attack("xss")], true));
+        assert!(run(&[Attack("sqli"), Attack("xss"), Attack("path_traversal")], false));
+        assert!(is_tool("curl/8.5.0") && is_tool("") && is_tool("python-requests/2.32"));
+        assert!(!is_tool("okhttp/4.12.0") && !is_tool("Dart/3.5 (dart:io)") && !is_tool("Mozilla/5.0 (iPhone)"));
+    }
     #[test]
     fn path_scans_and_dead_links() {
         // a scanner: everything missing

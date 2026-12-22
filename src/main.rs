@@ -5,6 +5,7 @@ mod alerts;
 mod audit;
 mod canary;
 mod config;
+mod contain;
 mod decoys;
 mod detect;
 mod fleet;
@@ -74,6 +75,9 @@ fn main() {
             say!("config OK — mode={}, profile={} (page {} records, drip {}s, {} tarpit slots), {} app(s), alerts={}",
                 if c.mode == config::Mode::Shadow { "shadow" } else { "observe" }, c.profile, c.maze_page_size, c.drip_secs, c.max_tarpit,
                 c.apps.len(), if alerts_on { c.alerts.kind.as_str() } else { "off" });
+            if c.mode == config::Mode::Shadow && !c.contain_reads {
+                say!("note: contain_reads is off, so confirmed attackers can still read what the app shows them (contain_reads = true stops that)");
+            }
             if !c.canary_aws_key_id.is_empty() {
                 say!("real AWS canary key configured ({}…): it is handed to attackers, so it must be a canary with NO permissions", &c.canary_aws_key_id[..8]);
             }
@@ -140,7 +144,7 @@ fn run(cfg: Config) {
     let mut apps = Vec::new();
     for a in &cfg.apps {
         let trips = detect::Tripwires::build(&cfg, &a.disable_tripwires).unwrap_or_else(|e| die(&e));
-        apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default(), addrs: Default::default(), lat_us: Default::default(), routes: Default::default(), idle: Default::default() }));
+        apps.push(Arc::new(AppCtx { trips, app: a.clone(), mimic: Default::default(), addrs: Default::default(), lat_us: Default::default(), routes: Default::default(), idle: Default::default(), book: Default::default() }));
     }
     for w in &cfg.warnings {
         eprintln!("warning: config {w}");
@@ -230,7 +234,7 @@ fn admin(st: &State, apps: &[Arc<AppCtx>], s: &mut TcpStream) {
                 "unidentified_client_ip" => v(&x.unidentified),
                 "tripwire_hits" => v(&x.tripwire_hits), "signature_hits" => v(&x.signature_hits),
                 "decoys_served" => v(&x.decoys_served), "canaries_served" => v(&x.canaries_served), "canary_reuse" => v(&x.canary_reuse),
-                "shadow_writes" => v(&x.shadow_writes), "clients_flagged" => v(&x.flagged),
+                "shadow_writes" => v(&x.shadow_writes), "clients_contained" => v(&x.contained), "reads_contained" => v(&x.contained_reads), "clients_flagged" => v(&x.flagged),
                 "sessions_tracked" => st.sessions.lock().unwrap().len(), "ips_flagged_now" => st.flagged_ips.lock().unwrap().len(),
                 "bot_seconds_wasted" => v(&x.tarpit_ms) / 1000, "decoy_bytes_served" => v(&x.decoy_bytes),
                 "attacker_tokens_wasted_est" => v(&x.decoy_bytes) / 4,

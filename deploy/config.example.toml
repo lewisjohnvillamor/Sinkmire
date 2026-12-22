@@ -71,6 +71,10 @@ allow_ips = []
 ip_flag_secs = 3600
 # Flagged clients' normal page reads: "pass" (untouched) or "slow" (delayed)
 flagged_reads = "pass"
+# Clients that are clearly attackers (two different baits, a bait and an attack,
+# one bait taken by a script, or a fake key used) read made-up records in your
+# app's own format instead of your data. Put your own scanners in allow_ips.
+contain_reads = true
 signatures = true            # SQLi / traversal / XSS / log4shell / scanner UA detection
 session_ttl_secs = 86400
 maze_delay_ms = [800, 2500]  # extra wait before each fake API page

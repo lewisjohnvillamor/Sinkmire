@@ -8,10 +8,11 @@
 
 use crate::canary;
 use crate::config::{App, Mode};
+use crate::contain::{self, Answer, Asker, Book, Tee};
 use crate::decoys::{self, Ctx, Out};
 use crate::detect::{self, Decoy, Stack, Tripwires};
 use crate::sigs;
-use crate::state::{inc, ip_key, Event, Permit, ShadowWrite, State};
+use crate::state::{inc, ip_key, Event, Evidence, Permit, ShadowWrite, State};
 use crate::overlay::{self, Item};
 use crate::style::{self, Style};
 use crate::util::{ct_eq, hex, hmac, now, ts, Rng, J};
@@ -41,6 +42,8 @@ pub struct AppCtx {
     pub routes: Mutex<std::collections::HashMap<String, Learned>>,
     /// Open connections to the app, waiting for the next request.
     pub idle: Mutex<Vec<(Instant, TcpStream)>>,
+    /// What the app's reads look like, to make up records for contained clients.
+    pub book: Book,
 }
 
 /// Idle connections are dropped before apps do it themselves (Node: 5 s).
@@ -76,6 +79,8 @@ enum Relayed {
     Spent,
     /// the app closed or timed out without a word
     Nothing,
+    /// not passed on: the answer isn't something a contained client may see
+    Refused,
 }
 
 /// One answer of the app to a write.
@@ -329,7 +334,11 @@ fn read_exact_into(s: &mut TcpStream, mut have: Vec<u8>, total: usize) -> Option
 }
 
 /// Copy until EOF or error. Returns bytes copied.
-fn pump(from: &mut TcpStream, to: &mut TcpStream, mut limit: Option<u64>) -> u64 {
+fn pump(from: &mut TcpStream, to: &mut TcpStream, limit: Option<u64>) -> u64 {
+    pump_tee(from, to, limit, &mut None)
+}
+
+fn pump_tee(from: &mut TcpStream, to: &mut TcpStream, mut limit: Option<u64>, tee: &mut Option<&mut Tee>) -> u64 {
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0;
     loop {
@@ -342,6 +351,9 @@ fn pump(from: &mut TcpStream, to: &mut TcpStream, mut limit: Option<u64>) -> u64
             Ok(n) => {
                 if to.write_all(&buf[..n]).is_err() {
                     return total;
+                }
+                if let Some(t) = tee {
+                    t.push(&buf[..n]);
                 }
                 total += n as u64;
                 if let Some(l) = limit.as_mut() {
@@ -356,7 +368,7 @@ fn pump(from: &mut TcpStream, to: &mut TcpStream, mut limit: Option<u64>) -> u64
 /// where it ends even if the app keeps its connection open afterwards. If the
 /// framing doesn't parse, fall back to relaying until the app closes. True if
 /// the body ended where it said it would.
-fn pump_chunked(from: &mut TcpStream, to: &mut TcpStream, mut buf: Vec<u8>) -> bool {
+fn pump_chunked(from: &mut TcpStream, to: &mut TcpStream, mut buf: Vec<u8>, tee: &mut Option<&mut Tee>) -> bool {
     // make sure `buf` holds at least `n` bytes; false on EOF/error
     fn fill(from: &mut TcpStream, buf: &mut Vec<u8>, n: usize) -> bool {
         let mut chunk = [0u8; 16 * 1024];
@@ -420,13 +432,21 @@ fn pump_chunked(from: &mut TcpStream, to: &mut TcpStream, mut buf: Vec<u8>) -> b
         if to.write_all(&buf[..take]).is_err() {
             return false;
         }
+        if let Some(t) = tee {
+            t.push(&buf[..take]);
+        }
         buf.drain(..take);
         left -= take as u64;
         if left > 0 {
-            let got = pump(from, to, Some(left));
+            let got = pump_tee(from, to, Some(left), tee);
             if got < left {
                 return false;
             }
+        }
+        if let Some(t) = tee {
+            // the CRLF after the chunk isn't part of the body
+            let n = t.body.len().saturating_sub(2);
+            t.body.truncate(n);
         }
     }
 }
@@ -750,10 +770,23 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         user_agent: ua.chars().take(200).collect(),
     };
 
+    // Evidence for containment. A request some other site made this browser send
+    // (an image, a link), or a picture in a comment, is not the visitor's doing.
+    let site = req.get("sec-fetch-site");
+    let own_doing = matches!(site, "" | "none" | "same-origin") && matches!(req.get("sec-fetch-dest"), "" | "empty" | "document");
+    let evidence = |e: Evidence| {
+        if identified && own_doing && st.evidence(&sid, &ip, e, &ua) {
+            let what = if st.cfg.contain_reads { "clearly an attacker: reads get made-up records from here on" } else { "clearly an attacker, but its reads still reach the app (contain_reads = true stops that)" };
+            st.emit(mk("contain", if shadow && st.cfg.contain_reads { "contained" } else { "would_contain" }, format!("{what}; last: {e:?}").chars().take(300).collect()), shadow && st.cfg.contain_reads);
+        }
+    };
+
     if let Some(v) = identified_agent {
         let detail = format!("AI agent ({}% sure{}): {}", v.confidence, v.model.as_deref().map(|m| format!(", model: {m}")).unwrap_or_default(), v.evidence.join("; "));
         st.emit(mk("agent", "identified", detail), identified);
     }
+
+    let contained = || shadow && st.cfg.contain_reads && identified && st.is_contained(&sid, &ip, &ua);
 
     // 1. canary reuse: one of our fake keys came back
     let mut scan = String::with_capacity(raw.len() + body_text.len());
@@ -771,6 +804,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         inc(&st.stats.canary_reuse);
         if identified {
             st.record_hit(&sid, &ip, "canary_reuse real_aws_canary".into(), true);
+            evidence(Evidence::Key);
         }
         let detail = "the real AWS canary key was sent back to this server (it is shared by every client that took bait; see earlier `+real_aws_canary` events for who fetched it)".to_string();
         st.emit(mk("canary_reuse", if shadow { "flagged" } else { "logged" }, detail), true);
@@ -781,6 +815,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         let detail = format!("{} handed out under id {} (first fetched by ip {}) was used here", canary::kind_name(reuse.kind), hex(&reuse.owner), origin_ip);
         if identified {
             st.record_hit(&sid, &ip, format!("canary_reuse {}", canary::kind_name(reuse.kind)), true);
+            evidence(Evidence::Key);
         }
         st.with_session(&sid, |s| s.agent.used(now_ms));
         st.emit(mk("canary_reuse", if shadow { "flagged" } else { "logged" }, detail), true);
@@ -794,6 +829,9 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
 
     // 2. tripwires
     let hit = app.trips.matches(&path, stack);
+    if hit.is_some() {
+        evidence(Evidence::Bait(&path));
+    }
     if let Some((decoy, false)) = hit {
         // Bait for some other technology: serving it here would give the game away.
         // The client is still flagged, and the app answers with its own "not found".
@@ -922,6 +960,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         };
         let hit = sigs::classify(raw_path, query, &body_text, kind, &ua)
             .or_else(|| sigs::headers(&req.headers).map(|n| (n, sigs::Tier::Strong)));
+        let unmistakable = matches!(hit, Some((_, sigs::Tier::Strong)));
         // A look-alike (a search for "<script> tag", an article about SQL) goes
         // through untouched; only a second one from the same client counts.
         let hit = match hit {
@@ -947,6 +986,9 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         if let Some(sig) = hit {
             inc(&st.stats.signature_hits);
             let newly = identified && st.record_hit(&sid, &ip, format!("signature {sig}"), true);
+            if unmistakable {
+                evidence(Evidence::Attack(sig));
+            }
             // a scanner User-Agent alone is not an exploit attempt: flag, but let it through
             if shadow && sig != "scanner_user_agent" {
                 // Answer the way the app itself would, minus the attack:
@@ -955,6 +997,10 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
                 //  - otherwise: the app's own "not found" page, learned earlier
                 let clean_path = sigs::classify(raw_path, "", "", sigs::BodyKind::Other, "").is_none();
                 if matches!(method, "GET" | "HEAD") && clean_path && matches!(body, Body::None) {
+                    if contained() {
+                        st.emit(mk("signature", "absorbed", format!("signature={sig} (contained)")), true);
+                        return contain_read(st, app, client, &req, &sid, &ip, raw_path, &mk);
+                    }
                     st.emit(mk("signature", "absorbed", format!("signature={sig} (query removed, app answered)")), true);
                     return forward(st, app, client, &req, Body::None, Some(raw_path));
                 }
@@ -970,7 +1016,13 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
         }
     }
 
-    // 4. flagged clients
+    // 4. contained clients: nothing they read comes from the app's data
+    if !is_write && contained() {
+        drain(&mut client, &mut body, st.cfg.max_shadow_body);
+        return contain_read(st, app, client, &req, &sid, &ip, &req.line[1], &mk);
+    }
+
+    // flagged clients
     if identified && st.is_flagged(&sid, &ip) {
         // reads of what this client "wrote": its own world, nobody else's
         if shadow && matches!(method, "GET" | "HEAD") && st.worlds.has(&sid) {
@@ -1019,7 +1071,7 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
     let reading = identified && matches!(method, "GET" | "HEAD");
     let probe = if reading { detect::probe(raw_path) } else { None };
     LAST_STATUS.with(|c| c.set(0));
-    forward(st, app, client, &req, body, None);
+    forward_from(st, app, client, &req, body, None, (shadow && st.cfg.contain_reads && identified).then_some(ip));
     // 6. working through a list of paths: nearly everything it asks for is missing
     let asset = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".css", ".js", ".map", ".woff", ".woff2", ".ico"].iter().any(|e| raw_path.ends_with(e));
     if reading && !asset && LAST_STATUS.with(|c| c.get()) == 404 {
@@ -1047,6 +1099,81 @@ pub fn handle(st: &Arc<State>, app: &Arc<AppCtx>, mut client: TcpStream, peer: S
             }
         }
     }
+}
+
+/// Answer a read of a client that is clearly an attacker (see `contain`).
+#[allow(clippy::too_many_arguments)]
+fn contain_read(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, sid: &str, ip: &IpAddr, target: &str, mk: &dyn Fn(&'static str, &'static str, String) -> Event) {
+    inc(&st.stats.contained_reads);
+    let raw_path = target.split('?').next().unwrap_or("/");
+    let method = req.line[0].as_str();
+    let get = matches!(method, "GET" | "HEAD") && !req.has("upgrade");
+    // reads of what this client "wrote"
+    if let Some(item) = st.worlds.item(sid, raw_path).filter(|_| get) {
+        if item.deleted {
+            return not_found(st, app, &mut client, req, raw_path);
+        }
+        return respond(st, app, &mut client, Out::new(200, "application/json", item.obj.dump()), false, raw_path, Some(req));
+    }
+    let host = public_host(st, app, req);
+    let asker = Asker {
+        // per address, not per User-Agent, so a tool and a browser see the same records
+        seed: hmac(st.cfg.secret.as_bytes(), &[b"contain", app.app.name.as_bytes(), ip_key(ip).as_bytes()]),
+        host: &host,
+        logged_in: contain::has_login(&req.headers),
+        own: &|coll| st.worlds.list(sid, coll),
+    };
+    let answer = if get || method == "OPTIONS" { app.book.answer(target, &asker) } else { Answer::NotFound };
+    match answer {
+        Answer::Fake(status, ctype, headers, body) if get => {
+            st.emit(mk("contain", "made_up", format!("{status}, {} bytes", body.len())), false);
+            pace(app);
+            let mut msg = head_bytes(status, &ctype, body.len(), &headers);
+            if method != "HEAD" {
+                msg.extend_from_slice(body.as_bytes());
+            }
+            let _ = client.write_all(&msg);
+        }
+        Answer::NotFound => {
+            st.emit(mk("contain", "not_found", "nothing ordinary visitors open; the app was not asked".into()), false);
+            not_found(st, app, &mut client, req, raw_path)
+        }
+        _ => {
+            if !public_page(st, app, &mut client, req, raw_path) {
+                st.emit(mk("contain", "withheld", "the app's answer was not a public page".into()), false);
+                not_found(st, app, &mut client, req, raw_path);
+            }
+        }
+    }
+}
+
+/// Fetch a page the way an anonymous visitor would (no cookies, credentials,
+/// query or unusual headers) and pass it on if it is a page or a file pages
+/// need. False if nothing was sent.
+fn public_page(st: &State, app: &AppCtx, client: &mut TcpStream, req: &Head, raw_path: &str) -> bool {
+    const KEEP: &[&str] = &["host", "accept", "accept-language", "accept-encoding", "user-agent", "range", "if-none-match", "if-modified-since", "if-range",
+        "x-real-ip", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "cf-connecting-ip", "origin", "access-control-request-method", "access-control-request-headers"];
+    let started = Instant::now();
+    let mut head = format!("{} {raw_path} HTTP/1.1\r\n", req.line[0]);
+    for (k, v) in req.headers.iter().filter(|(k, _)| KEEP.iter().any(|w| k.eq_ignore_ascii_case(w))) {
+        if k.eq_ignore_ascii_case("host") && v.starts_with("sinkmire_") {
+            head.push_str(&format!("Host: {}\r\n", app.app.upstream));
+        } else {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    inc(&st.stats.forwarded);
+    let Ok(mut up) = connect(app) else { return false };
+    let timeout = Duration::from_secs(st.cfg.upstream_timeout_secs);
+    let _ = up.set_nodelay(true);
+    let _ = up.set_read_timeout(Some(timeout));
+    let _ = up.set_write_timeout(Some(timeout));
+    if up.write_all(&bytes(&head)).is_err() {
+        return false;
+    }
+    let how = Relay { is_head: req.line[0] == "HEAD", timing: (req.line[0] == "GET").then_some((started, &app.lat_us)), only_public: Some((raw_path, req.has("cookie"))), ..Relay::default() };
+    !matches!(relay_response(&mut up, client, how), Relayed::Refused | Relayed::Nothing)
 }
 
 /// Public hostname to show inside decoys. nginx sends Host=sinkmire_<app> unless the
@@ -1455,7 +1582,13 @@ pub fn dechunk(b: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Pass the request to the real app and relay the answer.
-fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Body, target: Option<&str>) {
+fn forward(st: &State, app: &AppCtx, client: TcpStream, req: &Head, body: Body, target: Option<&str>) {
+    forward_from(st, app, client, req, body, target, None)
+}
+
+/// `learner`: the visitor's address, when the answer may teach us what the
+/// app's reads look like.
+fn forward_from(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Body, target: Option<&str>, learner: Option<IpAddr>) {
     inc(&st.stats.forwarded);
     let started = Instant::now();
     let timeout = Duration::from_secs(st.cfg.upstream_timeout_secs);
@@ -1484,9 +1617,17 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
 
     // Same request line, same headers. Only: drop our own pass header, fix the Host
     // nginx invented for the upstream block, and ask for one request per connection.
+    let login = learner.is_some() && contain::has_login(&req.headers);
+    let (learn, plain) = match &learner {
+        Some(ip) if share && req.line[0] == "GET" && !req.has("range") && !req.has("if-none-match") && !req.has("if-modified-since") => app.book.wants(&req.line[1], login, ip),
+        _ => (false, false),
+    };
     let mut head = format!("{} {} {}\r\n", req.line[0], target.unwrap_or(&req.line[1]), req.line[2]);
     for (k, v) in &req.headers {
         let kl = k.to_ascii_lowercase();
+        if plain && kl == "accept-encoding" {
+            continue; // once per route: an answer we can read
+        }
         if kl.starts_with("x-sinkmire-") || (!upgrade && matches!(kl.as_str(), "connection" | "keep-alive" | "proxy-connection")) {
             continue;
         }
@@ -1513,7 +1654,12 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
             let reused = waiting.is_some();
             let Some(mut up) = waiting.take().or_else(open) else { return simple(&mut client, 502, "Bad Gateway") };
             let sent = up.write_all(&first).is_ok();
-            let r = if sent { relay_response(&mut up, &mut client, req.line[0] == "HEAD", timing, None, reused) } else { Relayed::Nothing };
+            let mut tee = learn.then(Tee::default);
+            let how = Relay { is_head: req.line[0] == "HEAD", timing, reused, tee: tee.as_mut(), ..Relay::default() };
+            let r = if sent { relay_response(&mut up, &mut client, how) } else { Relayed::Nothing };
+            if let Some(t) = tee.filter(|t| t.status != 0) {
+                app.book.learn(&req.line[1], login, &learner.unwrap_or(IpAddr::from([0, 0, 0, 0])), t);
+            }
             match r {
                 // it was closed under us: once more, on a new connection
                 Relayed::Nothing if reused && started.elapsed() < Duration::from_secs(2) => continue,
@@ -1527,7 +1673,7 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
                         idle.push((Instant::now(), up));
                     }
                 }
-                Relayed::Spent => {}
+                Relayed::Spent | Relayed::Refused => {}
             }
             let _ = client.shutdown(Shutdown::Both);
             return;
@@ -1556,7 +1702,7 @@ fn forward(st: &State, app: &AppCtx, mut client: TcpStream, req: &Head, body: Bo
     let timing = (req.line[0] == "GET").then_some((started, &app.lat_us));
     let write = matches!(req.line[0].as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
     let mut cap: Option<Learned> = None;
-    if relay_response(&mut up, &mut client, req.line[0] == "HEAD", timing, write.then_some(&mut cap), false) == Relayed::Nothing {
+    if relay_response(&mut up, &mut client, Relay { is_head: req.line[0] == "HEAD", timing, cap: write.then_some(&mut cap), ..Relay::default() }) == Relayed::Nothing {
         simple(&mut client, 502, "Bad Gateway");
     }
     if let Some(mut l) = cap {
@@ -1581,16 +1727,35 @@ thread_local! {
     static LAST_STATUS: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
 }
 
+/// What to do besides relaying a response.
+#[derive(Default)]
+struct Relay<'a> {
+    is_head: bool,
+    timing: Option<(Instant, &'a AtomicU64)>,
+    /// keep the answer to a write
+    cap: Option<&'a mut Option<Learned>>,
+    /// the connection has carried a request before
+    reused: bool,
+    /// copy the answer, to learn from it
+    tee: Option<&'a mut Tee>,
+    /// (path, client sent cookies): pass on only what any visitor may see
+    only_public: Option<(&'a str, bool)>,
+}
+
 /// Relay the app's response verbatim. The head is only read to learn where the
 /// message ends, so we can hang up promptly even if the app keeps its side open.
-fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, timing: Option<(Instant, &AtomicU64)>, mut cap: Option<&mut Option<Learned>>, reused: bool) -> Relayed {
+fn relay_response(up: &mut TcpStream, client: &mut TcpStream, how: Relay) -> Relayed {
+    let Relay { is_head, timing, mut cap, reused, mut tee, only_public } = how;
     let mut sent_any = false;
     loop {
-        let Some((raw, rest)) = read_head(up) else {
+        let Some((mut raw, rest)) = read_head(up) else {
             return if sent_any { Relayed::Spent } else { Relayed::Nothing };
         };
         sent_any = true;
-        let Some(h) = parse_head(&raw) else {
+        let Some(mut h) = parse_head(&raw) else {
+            if only_public.is_some() {
+                return Relayed::Refused;
+            }
             // can't interpret it: just relay bytes until the app closes
             let _ = client.write_all(&raw);
             let _ = client.write_all(&rest);
@@ -1613,6 +1778,17 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, tim
             let old = lat.load(Relaxed);
             let new = if old == 0 { sample } else if sample < old { (old * 3 + sample) / 4 } else { (old * 63 + sample) / 64 };
             lat.store(new, Relaxed);
+        }
+        if let Some((path, had_cookie)) = only_public {
+            let ok = matches!(status, 204 | 301 | 302 | 303 | 304 | 307 | 308) || (matches!(status, 200 | 206 | 404 | 416) && contain::public_type(h.get("content-type"), path));
+            if !ok || h.has("content-disposition") {
+                return Relayed::Refused;
+            }
+            if had_cookie {
+                // it has a session already; a new one on every page would stand out
+                h.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"));
+                raw = without_cookies(&raw);
+            }
         }
         if status < 200 && client.write_all(&raw).is_err() {
             return Relayed::Spent;
@@ -1651,14 +1827,23 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, tim
             let whole = !chunked && len.is_some_and(|n| n <= 4096 && rest.len() as u64 >= n) && !h.has("content-encoding");
             *c = Some(Learned { status, headers: h.headers.clone(), body: whole.then(|| rest[..len.unwrap_or(0) as usize].to_vec()), lat_us: 0 });
         }
+        if let Some(t) = tee.as_mut() {
+            t.status = status;
+            t.headers = h.headers.clone();
+        }
+        // only JSON bodies are looked at
+        let mut tee = tee.take().filter(|_| h.get("content-type").to_ascii_lowercase().contains("json"));
         let clean = match (chunked, len) {
-            (true, _) => client.write_all(&out).is_ok() && pump_chunked(up, client, rest),
+            (true, _) => client.write_all(&out).is_ok() && pump_chunked(up, client, rest, &mut tee),
             (false, Some(n)) => {
                 // head and body in one packet when the body is already here
                 let take = (rest.len() as u64).min(n) as usize;
                 out.extend_from_slice(&rest[..take]);
+                if let Some(t) = tee.as_mut() {
+                    t.push(&rest[..take]);
+                }
                 let left = n - take as u64;
-                client.write_all(&out).is_ok() && rest.len() as u64 <= n && pump(up, client, Some(left)) == left
+                client.write_all(&out).is_ok() && rest.len() as u64 <= n && pump_tee(up, client, Some(left), &mut tee) == left
             }
             _ => {
                 out.extend_from_slice(&rest);
@@ -1670,6 +1855,20 @@ fn relay_response(up: &mut TcpStream, client: &mut TcpStream, is_head: bool, tim
         };
         return done(clean && clear);
     }
+}
+
+/// A response head without its `Set-Cookie` lines.
+fn without_cookies(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(p) = rest.windows(2).position(|w| w == b"\r\n") {
+        let (l, r) = rest.split_at(p + 2);
+        rest = r;
+        if !(l.len() > 11 && l[..11].eq_ignore_ascii_case(b"set-cookie:")) {
+            out.extend_from_slice(l);
+        }
+    }
+    out
 }
 
 /// The app's response head with `Connection: close` where the app has its
