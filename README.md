@@ -114,15 +114,35 @@ Behind the Cloudflare proxy, install with `--cloudflare`: see [Behind Cloudflare
 
 **Decoys are per session:** values come from the session id, so a re-fetch shows the same "secrets". Fake people use **your own domain** for emails, so no real outside person ever appears. Decoys contain no scripts or payloads. There is no hack-back.
 
-## What only Sinkmire does
+### Confirmed attackers read made-up data
+
+Swallowing writes is half the job: an attacker who found a way to read other people's orders could be flagged and still collect them. With `contain_reads = true` (the default in new installs), a client that is **clearly** an attacker stops reading your data too:
+
+- **JSON routes** answer with invented records in your app's own format: same fields, same kinds of values, same headers, the same record on every read, and a list that matches its records. Another attacker gets different ones.
+- **Pages and static files** that ordinary visitors open still load, fetched as an anonymous visitor: no cookies, no credentials, no query string.
+- **Everything else** gets your app's own "not found" page, and your app is not asked.
+
+Being flagged takes one hit. Containment takes proof: a fake key used, two different baits, a bait and an attack, one bait taken by a script or command-line tool, or three different kinds of attack. It follows the client (address and User-Agent) for 24 hours; a browser or phone app that merely shares the attacker's address is left alone.
+
+In a test with a small shop app, a contained attacker tried 41 order numbers, 12 of them real customers' orders. None of those requests reached the app; before this change every such request did. None of the 57 normal clients in the test traffic was contained, nor was any of 3,018 clients who each sent one harmless technical text full of SQL, shell and HTML.
+
+To learn the format, Sinkmire notes field names and the kind and length of each value while people use your app ("e-mail address", "4 digits"). It never keeps the values, except single words under fields such as `status` or `currency`. All of it is in memory and gone on restart.
+
+**Upgrading?** Nothing changes until you add `contain_reads = true` to your config. Until then, `contain` events in the log say which clients it would have contained.
+
+## What sets it apart
 
 - **It checks itself.** `sinkmire audit` plays a careful attacker against your own install: it compares the decoys with your real app (headers, ETags, timing, `Range`, cache revalidation, made-up file names, writes before and after taking bait, `.git`, the fake keys) and lists every difference with a believability score. Run it after setup and after app changes.
 - **Each attacker gets a consistent world.** What a flagged client "creates" shows up in its own later reads (`GET /api/orders/4821`, the order list) and nowhere else.
+- **It learns your app by itself:** headers, 404 page, timing, answers to writes and the format of your data. There are no policies or decoy templates to write.
+- **Its detection is measured on other people's attack data**, misses included: [docs/accuracy.md](docs/accuracy.md).
 - **It tells you what drove the attack.** AI agent, script, crawler or person, with the evidence and often the model's own name.
 - **Your servers compare notes.** A fake key taken from one of your installs and tried on another is traced back to who took it.
 - **What it catches goes straight into your intel tools** as STIX 2.1 or a MISP event.
 
 All of it with zero third-party libraries, no LLM bill and no telemetry.
+
+None of these ideas belongs to Sinkmire alone. [Chicane](https://github.com/manifold-security/chicane) also identifies AI agents, traces fake keys, shares state between replicas and exports STIX, and it has things Sinkmire doesn't: Envoy and Kubernetes support, a policy language, Prometheus metrics, and published runs against real AI attackers. If you run Kubernetes, look there first.
 
 ### Audit your install
 
@@ -333,6 +353,7 @@ Trade-offs you should know:
 
 ## Limits (honest)
 - A determined human can still work out that the fake area is fake (see [Believability](#believability)); by then they have already set off the alert.
+- Containment follows an address and User-Agent. An attacker who switches to a new browser identity reads real data again until it takes bait again. JSON routes nobody has used since the last restart answer "not found" instead of made-up records, and an attacker who compares a record it read *before* being contained can see that it changed.
 - A careful attacker who only uses legitimate paths never trips anything. This doesn't replace patching, auth or a WAF.
 - The fake Stripe/GitHub/internal keys are dead strings, and so is the AWS key unless you set a [real canary](#real-canary-keys-optional). An agent that tests a dead key against the real service learns it is fake. You still got the alert the moment they took it.
 - A flag follows the client IP for an hour (`ip_flag_secs`). People sharing that IP (offices, mobile carriers) have their writes swallowed too for that hour; lower it if your users are mostly on shared IPs.

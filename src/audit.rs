@@ -267,7 +267,21 @@ fn audit_app(cfg: &Config, app: &App, write_path: Option<&str>) -> Vec<Check> {
         });
     }
 
-    // 8. nothing that names the tool
+    // 8. a client that is clearly an attacker (`a` took several baits above)
+    // still finds the site looking the same
+    if cfg.contain_reads && cfg.mode == crate::config::Mode::Shadow {
+        let odd = format!("/{}", rng.word(11).to_lowercase());
+        let mut diffs = Vec::new();
+        for p in ["/", odd.as_str()] {
+            if let (Some(r), Some(f)) = (x.direct("GET", p, &[]), x.via(&a, "GET", p, &[], b"")) {
+                if r.status != f.status { diffs.push(format!("{p} answers {} (the app: {})", f.status, r.status)) }
+                if r.shape() != f.shape() { diffs.push(format!("{p} sends {:?} (the app: {:?})", f.shape(), r.shape())) }
+            }
+        }
+        out.push(pass("Contained view", diffs.is_empty(), if diffs.is_empty() { "home page and 404 look the same to a contained client".into() } else { diffs.join("; ") }));
+    }
+
+    // 9. nothing that names the tool
     let leak = x.seen.iter().find(|r| r.headers.iter().any(|(k, v)| k.to_ascii_lowercase().contains("sinkmire") || v.to_ascii_lowercase().contains("sinkmire")) || r.text().to_ascii_lowercase().contains("sinkmire"));
     out.push(pass("No giveaways", leak.is_none(), match leak { None => format!("{} responses, none mention Sinkmire", x.seen.len()), Some(r) => format!("a {} response mentions Sinkmire", r.status) }));
     out

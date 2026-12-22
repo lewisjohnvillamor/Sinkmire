@@ -2,6 +2,17 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.13.0 — 2026-12-23
+
+Read containment: a confirmed attacker can no longer read your data. Until now its writes were swallowed but its reads went to the app.
+
+### Added
+- **`contain_reads`**: clients that are clearly attackers get made-up records in the app's own format, pages as an anonymous visitor sees them, and the app's "not found" page for the rest. On in new installs. **Existing configs are unchanged until you add `contain_reads = true`**; the log then already shows `would_contain` events. A config with the setting still loads in older versions.
+- `clients_contained` and `reads_contained` in `/stats`, `contained` in `/sessions`, `contain` events, and a "Contained view" check in `sinkmire audit`.
+
+### Changed
+- README: the section "What only Sinkmire does" claimed things other tools also do. It is now "What sets it apart" and says who else does what.
+
 ## 0.12.0 — 2026-12-22
 
 Detection that holds up on attacks it wasn't written for, and connection reuse. Measured on public payload lists, on a half never looked at: attack payloads noticed 54% → 92%, harmless technical text wrongly acted on 0.2% → 0.1% ([docs/accuracy.md](docs/accuracy.md)).
