@@ -2,6 +2,11 @@
 
 All notable changes to Sinkmire. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.14.0 — 2026-12-23
+
+### Added
+- **Scripts posing as browsers are treated as scripts.** Current Chrome, Edge, Firefox and Safari send `Sec-Fetch-*` headers with every request to an HTTPS site. A client that calls itself one of them and leaves them out needs only one bait to be contained (`contain_reads`), and changing its browser identity no longer shakes containment off. It is never flagged or contained for this alone. The check starts once two addresses have shown the headers on that app, and is off for plain HTTP, older browsers, in-app web views, phone apps and bots.
+
 ## 0.13.0 — 2026-12-23
 
 Read containment: a confirmed attacker can no longer read your data. Until now its writes were swallowed but its reads went to the app.

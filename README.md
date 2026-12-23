@@ -122,7 +122,7 @@ Swallowing writes is half the job: an attacker who found a way to read other peo
 - **Pages and static files** that ordinary visitors open still load, fetched as an anonymous visitor: no cookies, no credentials, no query string.
 - **Everything else** gets your app's own "not found" page, and your app is not asked.
 
-Being flagged takes one hit. Containment takes proof: a fake key used, two different baits, a bait and an attack, one bait taken by a script or command-line tool, or three different kinds of attack. It follows the client (address and User-Agent) for 24 hours; a browser or phone app that merely shares the attacker's address is left alone.
+Being flagged takes one hit. Containment takes proof: a fake key used, two different baits, a bait and an attack, one bait taken by a script or command-line tool, or three different kinds of attack. A client that claims to be a current browser but leaves out the `Sec-Fetch-*` headers those send counts as a script (only on sites where real browsers have been seen sending them). It follows the client (address and User-Agent) for 24 hours; a browser or phone app that merely shares the attacker's address is left alone.
 
 In a test with a small shop app, a contained attacker tried 41 order numbers, 12 of them real customers' orders. None of those requests reached the app; before this change every such request did. None of the 57 normal clients in the test traffic was contained, nor was any of 3,018 clients who each sent one harmless technical text full of SQL, shell and HTML.
 
@@ -353,7 +353,7 @@ Trade-offs you should know:
 
 ## Limits (honest)
 - A determined human can still work out that the fake area is fake (see [Believability](#believability)); by then they have already set off the alert.
-- Containment follows an address and User-Agent. An attacker who switches to a new browser identity reads real data again until it takes bait again. JSON routes nobody has used since the last restart answer "not found" instead of made-up records, and an attacker who compares a record it read *before* being contained can see that it changed.
+- Containment follows an address and User-Agent. An attacker who drives a real browser, or claims to be a very old one, and switches identity reads real data again until it takes bait again. Whatever an attacker reads before its first bait is real. JSON routes nobody has used since the last restart answer "not found" instead of made-up records, and an attacker who compares a record it read *before* being contained can see that it changed.
 - A careful attacker who only uses legitimate paths never trips anything. This doesn't replace patching, auth or a WAF.
 - The fake Stripe/GitHub/internal keys are dead strings, and so is the AWS key unless you set a [real canary](#real-canary-keys-optional). An agent that tests a dead key against the real service learns it is fake. You still got the alert the moment they took it.
 - A flag follows the client IP for an hour (`ip_flag_secs`). People sharing that IP (offices, mobile carriers) have their writes swallowed too for that hour; lower it if your users are mostly on shared IPs.
